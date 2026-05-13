@@ -1,0 +1,41 @@
+---
+title: "Sensitivity_analysis_revised"
+author: "Keyong Deng"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+# 1. packages
+```{r}
+library(meta)
+library(tibble)
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(here)
+library(ggplot2)
+library(patchwork)
+library(ggrepel)
+
+```
+
+# 2. data
+```{r}
+EPIC <- openxlsx::read.xlsx(xlsxFile = here("output", "tables", "EPIC_all.xlsx"))
+unique(EPIC$exposure_rename) %>% length() # 49 metabolites
+```
+
+# 2.1 harominized data
+```{r}
+
+```
+
+# 3. Loo analysis
+```{r}
+# Leave-one-SNV-out analysis in the MR analysis of metabolites
+
+perform_loo_analysis <- function(data, exposure_interest, pval_threshold, cohort){
+  is_uk <- cohort %in% c("U")
+}
+```
+

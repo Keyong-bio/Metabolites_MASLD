@@ -1,0 +1,818 @@
+---
+title: "HDL_correlation_analysis"
+author: Lisa steur and Keyong
+reviewer: Keyong and Lisa steur
+format: html
+editor: visual
+execute:
+    echo: false
+date: 2025-05-28
+---
+
+# 0. Set up
+
+-   MB_35159_scale: cysteine-glutathione disulfide
+
+```{r setup}
+# Load packages
+pacman::p_load("conflicted",      # Package conflicts
+               "here",            # Relative directories
+               "dplyr",           # Data wrangling
+               "purrr",           # Functional programming
+               "stringr",         # Working with character strings
+               "tidyr",           # Pivoting data
+               "gtsummary",       # Summary table
+               "ggplot2",         # Data visualisation
+               "patchwork",       # Adding plots together
+               "ppcor",           # Partial correlation
+               "gridExtra",       # Grid arrange plots
+               "haven",           # Read in data
+               "corrplot",        # Correlation plot
+               "janitor",         # Clean column names
+               "ggembl"           # Plot theme
+)
+
+# Solve conflicts
+conflicts_prefer(dplyr::filter)
+conflicts_prefer(dplyr::select)
+conflicts_prefer(patchwork::area)
+
+# =============================================================================
+# Constants
+# =============================================================================
+
+KJ_TO_KCAL <- 4.184
+
+# Metabolite name lookup (single source of truth)
+MB_LABELS <- c(
+  "MB_35159_scale" = "Cysteine-glutathione disulfide",
+  "MB_52682_scale" = "1-(1-enyl-palmitoyl)-2-linoleoyl-GPC(P-16:0/18:2)"
+)
+
+# Short labels for facet strips (long names get truncated)
+MB_LABELS_SHORT <- c(
+  "MB_35159_scale" = "CysGSSG",
+  "MB_52682_scale" = "GPC(P-16:0/18:2)"
+)
+
+# Diet label lookup
+DIET_LABELS <- c(
+  "AMED_eadj_scale"      = "AMED",
+  "hPDI_eadj_scale"      = "hPDI",
+  "rDII_eadj_scale"      = "rDII",
+  "rEDIH_eadj_scale"     = "rEDIH",
+  "HEI_eadj_scale"       = "AHEI",
+  "fiber_g_eadj_scale"   = "Fiber_intake"
+)
+
+# Food component label lookup
+FOOD_LABELS <- c(
+  "gday_fruit_scaled"       = "Fruit",
+  "gday_vegetables_scaled"  = "Vegetables",
+  "gday_nuts_scaled"        = "Nut",
+  "gday_proc_scaled"        = "Processed meat",
+  "gday_legumes_scaled"     = "Legumes",
+  "gday_grains_scaled"      = "Grains",
+  "gday_ssb_scaled"         = "Sweet beverage",
+  "gday_tea_scaled"         = "Tea",
+  "gday_unproc_scaled"      = "Unprocessed meat",
+  "fg_dairy_scaled"         = "Dairy",
+  "fg_fish_scaled"          = "Fish",
+  "alc_g_scaled"            = "Alcohol",
+  "fg_sweetsnacks_scaled"   = "Sweetsnacks"
+)
+
+# Significance color palette (consistent across all figures)
+SIG_COLORS <- c("Significant"     = "#d62728",
+                "Not significant"  = "#1F77B4")
+SIG_SHAPES <- c("Significant"     = 16,
+                "Not significant"  = 1)
+
+# Covariate sets (single source of truth -- change here to update all models)
+COVARIATES_BASE <- c("sexe", "leeftijd", "leismeth", "smoking",
+                     "vetpercentage", "medC10liplow", "diab_prev",
+                     "cvd", "bmr_MJ", "wdieet_x", "kJ", "menopause2")
+
+COVARIATES_FOOD <- c("sexe", "leeftijd", "leismeth", "smoking",
+                     "vetpercentage", "medC10liplow", "diab_prev",
+                     "cvd", "kcal", "bmr_MJ", "wdieet_x", "menopause2")
+
+COVARIATES_MET_MASLD <- c(COVARIATES_BASE, "dhdi")
+
+#' Energy adjustment via the residual method (Willett et al., 1997)
+#' Performs sex-stratified residual energy adjustment.
+#' Equivalent to: residuals + mean(Y) within each sex stratum.
+#' 
+# energy_adjust_residual <- function(score_var, energy_var = "kcal",
+#                                    sex_var = "sexe", id_var = "ID", data) {
+#   eadj_col <- paste0(score_var, "_eadj")
+#   data[[eadj_col]] <- NA_real_
+# 
+#   for (sex_level in unique(data[[sex_var]])) {
+#     idx <- which(data[[sex_var]] == sex_level &
+#                  !is.na(data[[score_var]]) &
+#                  !is.na(data[[energy_var]]))
+# 
+#     if (length(idx) < 3) next
+# 
+#     model <- lm(data[[score_var]][idx] ~ data[[energy_var]][idx])
+#     mean_score <- mean(data[[score_var]][idx])
+#     data[[eadj_col]][idx] <- residuals(model) + mean_score
+#   }
+# 
+#   data
+# }
+
+# =============================================================================
+# Helper functions
+# =============================================================================
+
+# Unified regression wrapper
+# Handles both linear (gaussian) and logistic (binomial) regression.
+# Returns full-precision p-values; rounding is done only at display time.
+fit_regression <- function(outcome, exposure, covariates, data,
+                           family = gaussian(), exponentiate = FALSE) {
+  # Validate variables exist
+  required_vars <- unique(c(outcome, exposure, covariates))
+  missing_vars <- required_vars[!required_vars %in% names(data)]
+  if (length(missing_vars) > 0) {
+    stop("Missing required variables: ", paste(missing_vars, collapse = ", "))
+  }
+
+  # Build formula and fit model
+  cov_str <- paste(covariates, collapse = " + ")
+  formula_obj <- as.formula(paste(outcome, "~", exposure, "+", cov_str))
+  model <- glm(formula_obj, data = data, family = family)
+
+  # Extract results (Wald CIs for consistency with Wald p-values)
+  coef_summary <- summary(model)$coefficients
+  est   <- coef_summary[2, "Estimate"]
+  p_col <- ncol(coef_summary)
+  p_val <- coef_summary[2, p_col]
+  ci    <- confint.default(model)[2, ]
+
+  tfn <- if (exponentiate) exp else identity
+
+  data.frame(
+    estimate = tfn(est),
+    ci_lower = tfn(ci[1]),
+    ci_upper = tfn(ci[2]),
+    p_value  = p_val,
+    exposure = exposure,
+    outcome  = outcome,
+    stringsAsFactors = FALSE
+  )
+}
+
+# Apply label lookup with fallback to original name
+apply_labels <- function(x, lookup) {
+  ifelse(x %in% names(lookup), lookup[x], x)
+}
+
+# Classify FDR significance (handles exact boundary)
+classify_fdr <- function(p_adj, threshold = 0.05) {
+  ifelse(p_adj < threshold, "Significant", "Not significant")
+}
+
+# =============================================================================
+# Set results directory and read data
+# =============================================================================
+
+RESULTS_DIR <- here::here("Results")
+
+data <- read_dta(here::here("NEO_analyse_PP256_metabolomics_diet_MASLD_Deng_2026-02-03.dta"))
+
+# Extract HDL/LDL column names (excluding ratios)
+select_columns <- data |>
+  dplyr::select(contains("HDL"), contains("LDL")) |>
+  colnames()
+
+metabolite_ratio <- read.csv(here::here("Metabolite_Ratios_list.csv"))
+select_columns <- select_columns[!select_columns %in% metabolite_ratio$x]
+select_columns
+```
+
+# 1. Data Clean
+
+```{r data-clean}
+metabolites_col <- c("MB_35159", "MB_52682")
+
+# Check missingness per metabolite column
+sapply(data[metabolites_col], function(x) sum(is.na(x)))
+
+# Keep complete cases on both metabolites
+LD_data <- data[complete.cases(data$MB_35159, data$MB_52682), ]
+
+table(LD_data$diab_prev)
+dim(LD_data) # 599 obs
+
+# Overview of key variable missingness
+variables <- c("MB_35159", "MB_52682",
+               "TG_perc", "vetpercentage", "ASAT1", "ALAT1", "medC10liplow",
+               "AMED", "hPDI", "DII", "EDIH", "HEI", "vezel_g")
+
+sapply(variables, function(x) sum(is.na(LD_data[, x])))
+```
+
+# 2. Description of participants (Supplementary Table 10)
+
+```{r Table1}
+LD_data |>
+  tbl_summary(
+    include = c(sexe, leeftijd, TG_perc, bmim, ASAT1, ALAT1,
+                leismeth, smoking, vetpercentage, medC10liplow,
+                diab_prev, cvd)
+  )
+```
+
+# 3. Energy adjustment for dietary scores
+
+```{r energy-adjustment}
+# Create row ID for merging
+LD_data$ID <- seq_len(nrow(LD_data))
+
+# Unit conversions
+LD_data$kcal <- LD_data$kJ / KJ_TO_KCAL
+LD_data$bmr_MJ <- LD_data$bmr * KJ_TO_MJ
+
+# Energy adjustment for all dietary pattern scores (sex-stratified residual method)
+diet_score_names <- c("AMED", "hPDI", "DII", "EDIH", "HEI", "vezel_g")
+
+for (score in diet_score_names) {
+  LD_data <- energy_adjust_residual(score, energy_var = "kcal", data = LD_data)
+}
+
+# Recode menopause: males -> 0, females with data -> keep, females missing -> NA
+LD_data$menopause2 <- dplyr::case_when(
+  LD_data$sexe == 1               ~ 0L,
+  !is.na(LD_data$menopause2)      ~ as.integer(LD_data$menopause2),
+  TRUE                            ~ NA_integer_
+)
+
+# Convert categorical variables to factors
+LD_data <- LD_data |>
+  dplyr::mutate(
+    smoking      = as.factor(smoking),
+    medC10liplow = as.factor(medC10liplow),
+    cvd          = as.factor(cvd),
+    diab_prev    = as.factor(diab_prev)
+  )
+
+table(LD_data$diab_prev)
+table(LD_data$cvd)
+```
+
+# 4. Scaling the variables
+
+```{r scaling}
+# Rename and reverse dietary scores
+LD_data <- LD_data |>
+  dplyr::rename(fiber_g_eadj = vezel_g_eadj) |>
+  dplyr::mutate(
+    rEDIH_eadj = EDIH_eadj * (-1),
+    rDII_eadj  = DII_eadj * (-1)
+  )
+
+# Define variable groups (use distinct names to avoid shadowing)
+diets_eadj <- c("AMED_eadj", "hPDI_eadj", "rDII_eadj",
+                "rEDIH_eadj", "HEI_eadj", "fiber_g_eadj")
+MBs_raw    <- c("MB_35159", "MB_52682")
+
+# Scale dietary scores (z-score)
+for (diet in diets_eadj) {
+  LD_data[[paste0(diet, "_scale")]] <- as.numeric(scale(LD_data[[diet]]))
+}
+
+# Scale metabolites (log then z-score)
+for (MB in MBs_raw) {
+  LD_data[[paste0(MB, "_scale")]] <- as.numeric(scale(log(LD_data[[MB]])))
+}
+
+LD_data$TG_perc_log <- log(LD_data$TG_perc)
+
+# Define scaled variable vectors for downstream use
+diets_scaled <- paste0(diets_eadj, "_scale")
+MBs_scaled   <- paste0(MBs_raw, "_scale")
+```
+
+# 5. Check the assumption for the GLM (not included in the manuscript)
+
+```{r assumption-check}
+# Proper residual diagnostics: fit a baseline model and examine residuals
+colors <- c("lightblue", "lightcoral")
+
+for (i in seq_along(MBs_scaled)) {
+  # Fit a simple model to get proper residuals (not just mean - Y)
+  formula_diag <- as.formula(paste(MBs_scaled[i], "~ sexe + leeftijd + bmim"))
+  model_diag <- lm(formula_diag, data = LD_data)
+  resid_vals <- residuals(model_diag)
+
+  pdf(file.path(RESULTS_DIR, paste0("Residual_metabolites_", i, ".pdf")),
+      width = 10, height = 6)
+  par(mfrow = c(1, 2))
+  hist(resid_vals,
+       main = MB_LABELS[MBs_scaled[i]],
+       xlab = "Model residuals",
+       cex.main = 0.8, col = colors[i])
+  qqnorm(resid_vals,
+         main = paste("Q-Q Plot:", MB_LABELS[MBs_scaled[i]]),
+         cex.main = 0.7)
+  qqline(resid_vals, col = "red")
+  dev.off()
+}
+```
+
+## 5.1 Check the scatter plot
+
+Not included in the manuscript
+
+```{r scatter-check}
+col_labels <- c("MB_35159_scale" = "#007A53",
+                "MB_52682_scale" = "#6CC24A")
+
+# Build all scatter plots using expand.grid + pmap
+scatter_grid <- expand.grid(MB = MBs_scaled, diet = diets_scaled,
+                            stringsAsFactors = FALSE)
+
+plots <- purrr::pmap(scatter_grid, function(MB, diet) {
+  model <- lm(LD_data[[MB]] ~ LD_data[[diet]])
+  slope <- coef(model)[2]
+
+  xlabel <- apply_labels(diet, DIET_LABELS)
+  ylabel <- stringr::str_wrap(apply_labels(MB, MB_LABELS), width = 30)
+  point_color <- ifelse(MB %in% names(col_labels), col_labels[MB], "#003DA5")
+
+  ggplot(LD_data, aes(x = .data[[diet]], y = .data[[MB]])) +
+    geom_point(color = point_color) +
+    geom_smooth(method = "lm", color = "red") +
+    labs(x = xlabel, y = ylabel) +
+    annotate("text", x = Inf, y = Inf,
+             label = paste("Slope:", round(slope, 2)),
+             hjust = 1.1, vjust = 1.5, size = 4, color = "black") +
+    theme_embl()
+})
+
+grid.arrange(grobs = plots, nrow = 4, ncol = 3)
+```
+
+# 6. Partial correlation analysis
+
+```{r partial-correlation}
+table(LD_data$MASLD)
+table(LD_data$wdieet_x)
+
+# Check for zeros/near-zeros in HDL/LDL columns before log transformation
+zero_counts <- sapply(LD_data[select_columns], function(x) sum(x <= 0, na.rm = TRUE))
+if (any(zero_counts > 0)) {
+  message("Warning: Columns with zero/negative values: ",
+          paste(names(zero_counts[zero_counts > 0]), collapse = ", "))
+}
+
+
+# Scale HDL/LDL columns: replace zeros with half-minimum, then log + z-score
+LD_data <- LD_data |>
+  dplyr::mutate(
+    across(
+      dplyr::all_of(select_columns),
+      ~ {
+        min_pos <- min(.[. > 0], na.rm = TRUE)
+        x_clean <- ifelse(. == 0, min_pos / 2, .)
+        as.numeric(scale(log(x_clean)))
+      },
+      .names = "{.col}_scale"
+    )
+  )
+
+test_cols <- paste0(select_columns, "_scale")
+
+# Run partial correlations for MB_52682 against all NMR metabolites
+pcor_covariates <- c("leeftijd", "bmim", "sexe")
+
+run_partial_correlations <- function(mb_var, mb_label, test_cols, data) {
+  result_list <- list()
+
+  for (hdl_col in test_cols) {
+    temp_df <- data |>
+      dplyr::select(all_of(c(mb_var, pcor_covariates, hdl_col))) |>
+      tidyr::drop_na()
+
+    pcor_result <- pcor.test(
+      temp_df[[hdl_col]],
+      temp_df[[mb_var]],
+      temp_df[, pcor_covariates]
+    )
+
+    result_list[[hdl_col]] <- data.frame(
+      N = pcor_result$n,
+      NMR_metabolites = hdl_col,
+      Metabolon_metabolites = mb_label,
+      Metabolon_var = mb_var,
+      estimate = pcor_result$estimate,
+      pvalue = pcor_result$p.value
+    )
+  }
+
+  results <- bind_rows(result_list)
+  results$pvalue_adj <- p.adjust(results$pvalue, method = "fdr")
+  results
+}
+
+# Partial correlations for MB_52682
+results_52682 <- run_partial_correlations(
+  "MB_52682_scale", MB_LABELS["MB_52682_scale"], test_cols, LD_data
+)
+
+# # Partial correlations for MB_35159
+# results_35159 <- run_partial_correlations(
+#   "MB_35159_scale", MB_LABELS["MB_35159_scale"], test_cols, LD_data
+# )
+
+# Show significant results
+subset(results_52682, pvalue_adj < 0.05)
+```
+
+# 7. Make correlation plot (Figure 3B)
+
+```{r correlation-plot, fig.height=5, fig.width=15}
+# Use MB_52682 results for Figure 3B
+results_df <- results_52682[order(results_52682$estimate), ]
+
+results_df$NMR_metabolites <- gsub("_1_scale", "", results_df$NMR_metabolites)
+
+# Classify significance
+results_df$color_group <- dplyr::case_when(
+  results_df$pvalue_adj >= 0.05                           ~ "Not Significant",
+  results_df$pvalue_adj < 0.05 & results_df$estimate > 0  ~ "Positive",
+  results_df$pvalue_adj < 0.05 & results_df$estimate < 0  ~ "Negative"
+)
+
+# Lollipop chart
+P1 <- ggplot(results_df, aes(x = reorder(NMR_metabolites, estimate), y = estimate)) +
+  geom_segment(aes(xend = NMR_metabolites, y = 0, yend = estimate),
+               color = "black", alpha = 0.5, linewidth = 1) +
+  geom_point(aes(color = color_group), size = 2) +
+  scale_color_manual(
+    values = c("Positive"        = "darkred",
+               "Negative"        = "navyblue",
+               "Not Significant" = "grey68"),
+    labels = c("Positive"        = "Positive (FDR-p < 0.05)",
+               "Negative"        = "Negative (FDR-p < 0.05)",
+               "Not Significant" = "Not significant")
+  ) +
+  theme_publication() +
+  labs(x = "",
+       y = "Partial Pearson Correlation Coefficients with\n 1-(1-enyl-palmitoyl)-2-linoleoyl-GPC(P-16:0/18:2)",
+       color = expression("FDR " * italic("P-value") * " < 0.05")) +
+  theme(legend.position = "inside",
+        legend.position.inside = c(0.95, 0.35),
+        axis.text.x = element_text(angle = 60, hjust = 1, vjust = 1, size = 8),
+        axis.title.x = element_text(size = 12),
+        axis.title.y = element_text(size = 12),
+        legend.justification = c(1, 1),
+        legend.text = element_text(size = 10),
+        legend.title = element_text(size = 10))
+P1
+
+ggsave(filename = file.path(RESULTS_DIR, "Figure3B.pdf"),
+       plot = P1, width = 15, height = 5)
+```
+
+# 8. Dietary pattern score to Metabolite levels
+
+```{r diet-to-metabolite}
+# Run all diet x metabolite regressions using expand.grid + pmap
+grid_diet_met <- expand.grid(exposure = diets_scaled, 
+                             outcome = MBs_scaled,
+                             stringsAsFactors = FALSE)
+
+results_diet_met <- purrr::pmap_dfr(grid_diet_met, function(exposure, outcome) {
+  fit_regression(outcome, exposure, COVARIATES_BASE, LD_data)
+})
+
+# FDR adjustment on full-precision p-values
+results_diet_met$FDR_p_value <- p.adjust(results_diet_met$p_value, method = "fdr")
+
+# Add display labels
+co_p_plot <- results_diet_met |>
+  dplyr::mutate(
+    Exposure    = apply_labels(exposure, DIET_LABELS),
+    Metabolites = apply_labels(outcome, MB_LABELS),
+    coefficient = estimate,
+    ci_lower    = ci_lower,
+    ci_upper    = ci_upper,
+    p.value     = p_value,
+    P_sig       = ifelse(p_value < 0.05, "*", ""),
+    coefficient_new = paste0(round(coefficient, 2), P_sig)
+  )
+
+# Display rounded results
+co_p_plot %>% 
+  dplyr::select(Exposure, Metabolites, coefficient, ci_lower, ci_upper,
+                p.value, FDR_p_value)  %>% 
+  dplyr::mutate(across(where(is.numeric), ~ round(.x, 3)))
+```
+
+# 9. Dietary pattern scores to prevalent MASLD
+
+```{r diet-to-masld}
+# Filter to MASLD cases and controls
+LD_data_masld <- LD_data |>
+  dplyr::filter(MASLD %in% c(0, 1))
+
+# Validate binary outcome
+stopifnot(length(unique(LD_data_masld$MASLD)) == 2)
+
+# Run all diet -> MASLD logistic regressions
+results_diet_masld_list <- lapply(diets_scaled, function(diet) {
+  fit_regression("MASLD", diet, COVARIATES_BASE, LD_data_masld,
+                 family = binomial(), exponentiate = TRUE)
+})
+all_results <- bind_rows(results_diet_masld_list)
+
+# FDR correction on full-precision p-values
+all_results$p_value_fdr <- p.adjust(all_results$p_value, method = "fdr")
+
+# Add display labels
+all_results <- all_results  %>% 
+  dplyr::mutate(
+    Exposure = apply_labels(exposure, DIET_LABELS),
+    Exposure = ifelse(Exposure == "Fiber_intake", "Fiber Intake", Exposure),
+    pass_fdr = classify_fdr(p_value_fdr)
+  )
+
+# Forest plot
+p <- ggplot(all_results, aes(x = estimate, y = Exposure,
+                              color = pass_fdr, shape = pass_fdr)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "black", alpha = 0.7) +
+  geom_errorbarh(aes(xmin = ci_lower, xmax = ci_upper),
+                 width = 0, linewidth = 0.8,
+                 position = position_dodge(width = 0.5)) +
+  geom_point(size = 3, position = position_dodge(width = 0.5)) +
+  scale_color_manual(values = SIG_COLORS, name = "FDR P-value") +
+  scale_shape_manual(values = SIG_SHAPES, name = "FDR P-value") +
+  scale_x_continuous(limits = c(0.3, 2.0),
+                     breaks = seq(0.3, 2.0, 0.1),
+                     labels = function(x) sprintf("%.1f", x),
+                     name = "OR (95%CI) \nper SD increase in dietary pattern score") +
+  theme_publication() +
+  guides(color = guide_legend(title = "FDR P-value",
+                              title.theme = element_text(size = 8)),
+         shape = guide_legend(title = "FDR P-value",
+                              title.theme = element_text(size = 8))) +
+  labs(y = NULL) +
+  ggtitle("The association between dietary score and prevalent MASLD") +
+  theme(legend.position = "inside",
+        legend.position.inside = c(0.95, 0.25),
+        legend.justification = c(1, 1),
+        axis.text.x = element_text(size = 9),
+        axis.text.y = element_text(size = 9),
+        axis.title.x = element_text(size = 10),
+        axis.title.y = element_text(size = 10),
+        plot.title = element_text(size = 12))
+
+print(p)
+
+ggsave(filename = file.path(RESULTS_DIR, "FigureS8.pdf"),
+       plot = p, height = 6, width = 6)
+```
+
+## 9.1 Metabolites and prevalent MASLD
+
+```{r metabolite-to-masld}
+# Validate binary outcome
+LD_data_masld <- LD_data |> dplyr::filter(MASLD %in% c(0, 1))
+stopifnot(length(unique(LD_data_masld$MASLD)) == 2)
+
+# Run metabolite -> MASLD logistic regressions
+Met_to_MASLD <- purrr::map_dfr(MBs_scaled, function(MB) {
+  fit_regression("MASLD", MB, COVARIATES_MET_MASLD, LD_data_masld,
+                 family = binomial(), exponentiate = TRUE)
+})
+
+# Add display labels
+Met_to_MASLD <- Met_to_MASLD  %>% 
+  dplyr::mutate(
+    Exposure = apply_labels(exposure, MB_LABELS),
+    OR       = estimate,
+    label    = sprintf("%.2f (%.2f\u2013%.2f)", estimate, ci_lower, ci_upper)
+  )
+
+# Display rounded results
+Met_to_MASLD |>
+  dplyr::select(Exposure, OR, ci_lower, ci_upper, p_value) |>
+  dplyr::mutate(across(where(is.numeric), ~ round(.x, 2)))
+
+# Forest plot
+Met_to_MASLD_p <- ggplot(Met_to_MASLD,
+                          aes(x = OR, y = Exposure)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "black", alpha = 0.7) +
+  geom_errorbarh(aes(xmin = ci_lower, xmax = ci_upper),
+                 height = 0.1, linewidth = 0.5,
+                 position = position_dodge(width = 0.5)) +
+  geom_point(size = 2, position = position_dodge(width = 0.5)) +
+  geom_text(aes(x = 1.15, label = label), hjust = 0, size = 2.5) +
+  scale_x_continuous(limits = c(0.3, 1.35),
+                     breaks = seq(0.3, 1.1, 0.1),
+                     labels = function(x) sprintf("%.1f", x),
+                     name = "OR (95% CI) per SD increase\nin metabolite levels") +
+  coord_cartesian(clip = "off") +
+  theme_publication() +
+  labs(y = NULL) +
+  ggtitle("The association between Metabolite and prevalent MASLD") +
+  theme(axis.title.x = element_text(size = 8),
+        axis.title.y = element_text(size = 8),
+        axis.text.y = element_text(size = 8))
+
+Met_to_MASLD_p
+```
+
+# 10. Including food component as the exposure
+
+```{r food-components, fig.width=10, fig.height=10}
+# Inspect available food columns
+colnames(LD_data)[grep("gday", colnames(LD_data))]
+
+# Create combined grains variable
+LD_data$gday_grains <- LD_data$gday_wholegrain + LD_data$gday_refinedgrain
+
+# Define food components
+food_raw <- c("gday_fruit", "gday_vegetables", "gday_nuts", "gday_proc",
+              "gday_legumes", "gday_grains", "gday_ssb", "gday_tea",
+              "fg_dairy", "fg_fish", "alc_g", "fg_sweetsnacks", "gday_unproc")
+
+# Select and scale food components
+LD_data3 <- LD_data |>
+  dplyr::select(all_of(MBs_scaled),
+                sexe, leeftijd, bmim, leismeth, smoking, vetpercentage,
+                medC10liplow, diab_prev, cvd, bmr_MJ, wdieet_x, kcal, MASLD,
+                TG_perc_log, menopause2,
+                all_of(diets_scaled),
+                all_of(food_raw))
+
+for (food_item in food_raw) {
+  LD_data3[[paste0(food_item, "_scaled")]] <- as.numeric(scale(LD_data3[[food_item]]))
+}
+
+food_scaled <- paste0(food_raw, "_scaled")
+
+# Correlation matrix: food components vs dietary scores
+reduced_data <- LD_data3[, c(food_scaled, diets_scaled)]
+correlation_matrix <- cor(reduced_data, use = "complete.obs")
+
+# Extract food-rows x diet-columns
+correlation_matrix_selected <- correlation_matrix[food_scaled, diets_scaled]
+
+# Reorder columns
+col_order <- c("AMED_eadj_scale", "hPDI_eadj_scale", "HEI_eadj_scale",
+               "fiber_g_eadj_scale", "rDII_eadj_scale", "rEDIH_eadj_scale")
+correlation_matrix_ordered <- correlation_matrix_selected[, col_order]
+
+# Apply labels
+correlation_matrix_ordered <- correlation_matrix_ordered |>
+  as.data.frame() |>
+  tibble::rownames_to_column("old_names") |>
+  dplyr::mutate(Food_component2 = FOOD_LABELS[old_names]) |>
+  dplyr::arrange(desc(hPDI_eadj_scale)) |>
+  dplyr::select(-old_names) |>
+  tibble::column_to_rownames("Food_component2") |>
+  as.matrix()
+
+colnames(correlation_matrix_ordered) <- c("AMED", "hPDI", "AHEI",
+                                           "Fiber intake", "rDII", "rEDIH")
+
+# Figure S7
+pdf(file.path(RESULTS_DIR, "FigureS7.pdf"), height = 10, width = 10)
+corrplot(correlation_matrix_ordered,
+         is.corr = FALSE,
+         method = "color",
+         tl.cex = 0.8, tl.srt = 45, tl.pos = "lt", tl.col = "black",
+         cl.length = 6,
+         col = COL1("YlOrRd"),
+         cl.pos = "b",
+         addgrid.col = "white",
+         addCoef.col = "black")
+dev.off()
+```
+
+## 10.1 GLM for each food item
+
+-   association with metabolite levels
+
+```{r food-to-metabolite}
+# Run all food x metabolite regressions
+grid_food_met <- expand.grid(exposure = food_scaled, outcome = MBs_scaled,
+                             stringsAsFactors = FALSE)
+
+results_food_met <- purrr::pmap_dfr(grid_food_met, function(exposure, outcome) {
+  fit_regression(outcome, exposure, COVARIATES_FOOD, LD_data3)
+})
+
+# FDR adjustment on full-precision p-values
+results_food_met$FDR_p_value <- p.adjust(results_food_met$p_value, method = "fdr")
+
+# Display results
+results_food_met |>
+  dplyr::mutate(across(where(is.numeric), ~ round(.x, 3)))
+```
+
+# 11. Clean the results
+
+> Combine the results for plotting: diet intake to metabolites
+
+```{r combine-results}
+# Clean food-to-metabolite results
+co_p_food <- results_food_met |>
+  dplyr::mutate(
+    Exposure    = apply_labels(exposure, FOOD_LABELS),
+    Metabolites = apply_labels(outcome, MB_LABELS),
+    coefficient = estimate,
+    p.value     = p_value
+  ) |>
+  dplyr::select(Exposure, Metabolites, coefficient, ci_lower, ci_upper,
+                p.value, FDR_p_value)
+
+# Clean diet-to-metabolite results
+co_p_diet <- co_p_plot |>
+  dplyr::select(Exposure, Metabolites, coefficient, ci_lower, ci_upper,
+                p.value, FDR_p_value)
+
+# Combine
+combine_Diet_Metabolite <- bind_rows(co_p_food, co_p_diet)
+
+combine_Diet_Metabolite <- combine_Diet_Metabolite |>
+  dplyr::mutate(
+    Group = ifelse(
+      Exposure %in% c("AHEI", "AMED", "rDII", "rEDIH", "Fiber_intake", "hPDI"),
+      "Dietary Pattern Score", "Food component"
+    ),
+    Exposure = ifelse(Exposure == "Fiber_intake", "Fiber Intake", Exposure)
+  )
+```
+
+## 11.1 Plot the whole results
+
+```{r plot-all-results}
+combine_Diet_Metabolite <- combine_Diet_Metabolite |>
+  dplyr::arrange(Metabolites, desc(coefficient)) |>
+  dplyr::mutate(
+    Exposure = factor(Exposure, levels = unique(Exposure)),
+    pass_fdr = classify_fdr(FDR_p_value)
+  )
+
+# Use short metabolite labels for facet strips
+combine_Diet_Metabolite <- combine_Diet_Metabolite |>
+  dplyr::mutate(
+    Metabolites_facet = dplyr::case_when(
+      grepl("Cysteine", Metabolites, ignore.case = TRUE)      ~ MB_LABELS_SHORT["MB_35159_scale"],
+      grepl("enyl-palmitoyl", Metabolites, ignore.case = TRUE) ~ MB_LABELS_SHORT["MB_52682_scale"],
+      TRUE ~ Metabolites
+    )
+  )
+
+p_DP_Met_CGD <- ggplot(combine_Diet_Metabolite,
+                        aes(x = coefficient, y = Exposure,
+                            color = pass_fdr, shape = pass_fdr)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "black", alpha = 0.7) +
+  geom_errorbarh(aes(xmin = ci_lower, xmax = ci_upper),
+                 height = 0.3, linewidth = 0.5,
+                 position = position_dodge(width = 0.5)) +
+  geom_point(size = 2, position = position_dodge(width = 0.5)) +
+  scale_color_manual(values = SIG_COLORS, name = "FDR P-value") +
+  scale_shape_manual(values = SIG_SHAPES, name = "FDR P-value") +
+  scale_x_continuous(limits = c(-0.6, 0.6),
+                     breaks = seq(-0.6, 0.6, 0.2),
+                     labels = function(x) sprintf("%.1f", x),
+                     name = "Beta (95% CI) per SD increase\nin dietary pattern score or individual food components") +
+  theme_publication() +
+  facet_grid(Group ~ Metabolites_facet, scales = "free_y",
+             space = "free_y", drop = TRUE) +
+  guides(color = guide_legend(title = "FDR P-value",
+                              title.theme = element_text(size = 8)),
+         shape = guide_legend(title = "FDR P-value",
+                              title.theme = element_text(size = 8))) +
+  labs(y = NULL) +
+  ggtitle("The association between Diet intake and Metabolite Levels") +
+  theme(strip.background = element_rect(fill = "grey80", color = "black"),
+        strip.text = element_text(color = "black", size = 8),
+        axis.title.x = element_text(size = 8),
+        axis.title.y = element_text(size = 8),
+        axis.text.y = element_text(size = 8))
+
+print(p_DP_Met_CGD)
+
+ggsave(filename = file.path(RESULTS_DIR, "Figure4B.pdf"), width = 8, height = 6)
+```
+
+## 11.2 Combine the results (Figure 4)
+
+```{r figure4-combined}
+p_result <- Met_to_MASLD_p / p_DP_Met_CGD +
+  plot_layout(heights = c(1, 4)) +
+  plot_annotation(tag_levels = "A") &
+  theme(plot.tag = element_text(face = "bold", size = 14))
+
+p_result
+
+ggsave(filename = file.path(RESULTS_DIR, "Figure4.pdf"),
+       plot = p_result, width = 12, height = 8)
+```

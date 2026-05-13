@@ -1,0 +1,457 @@
+---
+title: "01_Met_to_NAFLD_UK"
+author: "Keyong"
+date: "2024-03-26"
+output: html_document:
+    toc: yes
+    toc_depth: 3
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+    theme: paper
+    highlight: zenburn
+    df_print: paged
+editor_options:
+    chunk_output_type: console
+    width: 100%
+    fig_caption: true
+    number_sections: true
+    keep_md: true
+    self_contained: false
+    pandoc_args: ["--citeproc"]
+---
+
+# Load package
+```{r message=FALSE}
+library(pacman)
+pacman::p_load(data.table, ieugwasr, openxlsx, dplyr, readr,
+       compareGroups, ggplot2, TwoSampleMR, LDlinkR,
+       reshape2, 
+       ggcorrplot, # create the correlation matrix
+       ggforestplot, # For forest plots of metabolites
+       broom, # for nice output
+       tableone, # Descriptive 
+       stringr, # string handle
+       glue,
+       genetics.binaRies,
+       tidyr, gwasrapidd)
+source(file = "Functions.R")
+```
+
+# PART 1 ---------------------------------------------------
+## 1.1 GWAS for metabolite in the UK (INTERVAL)
+- The same procedure as the CLSA 
+
+```{r Readindata}
+rm(list = ls())
+
+## INTERVAL metabolites (68 files) ------
+load(file = "./GWAS_Metabolites/GWAS_Met_UK/INTERVAL_UK.Rdata") 
+
+## Data cleaning ---------------
+dat[["./INTERVAL_MRC-Epi_M32390.tbl.gz"]] <- dat[["./INTERVAL_MRC-Epi_M32390.tbl.gz"]] %>% 
+  dplyr::mutate(pvalue = as.numeric(pvalue)) %>% ## due to pvalue was character type, then change manually
+  filter(pvalue < 1e-5) 
+
+dat[["./INTERVAL_MRC-Epi_M33950.tbl.gz"]] <- dat[["./INTERVAL_MRC-Epi_M33950.tbl.gz"]] %>% 
+  dplyr::mutate(pvalue = as.numeric(pvalue)) %>% ## due to pvalue was character type, then change manually
+  filter(pvalue < 1e-5)
+
+# save(dat, file = "./GWAS_Metabolites/GWAS_Met_UK/INTERVAL_UK_1e-5.Rdata") 
+```
+
+## 1.2 using map file to convert chrpos into the rsID
+- CHR_POS
+- GRCh37
+
+```{r chr_pos}
+# chrpos <- fread("./clinicalepi/molepi/chrpos_rs.txt")
+# saveRDS(chrpos, file = "./clinicalepi/Keyong/Project2_Mendelian Randomization/GWAS_Metabolites/GWAS_Met_UK/chrpos_1000.Rdata")
+# p<1e-5
+load(file = "./GWAS_Metabolites/GWAS_Met_UK/INTERVAL_UK_1e-5.Rdata") 
+chrpos <- readRDS(file = "./GWAS_Metabolites/GWAS_Met_UK/chrpos_1000.Rdata")
+dt_exom  <- read.table(file = "./GWAS_Metabolites/GWAS_Met_UK/HumanCoreExome-24v1-0_A_rsids.txt", header = T)
+
+INTERVAL1_rsID <- list()
+for (i in 1:68) {
+  # i = 27
+  cat("\nThis is", i, "data")
+  INTERVAL1 <- dat[[i]]
+  INTERVAL1 <- separate(INTERVAL1, col = MarkerName, 
+                        into = c("CHR", "BP", "A1", "A2"), sep = ":") %>% 
+    separate(col = CHR, into = c("X", "CHR"), sep = "chr") %>% 
+    dplyr::mutate(CHRPOS = paste0(CHR,":", BP)) %>% 
+    dplyr::mutate(Allele1 = toupper(Allele1),
+                  Allele2 = toupper(Allele2)) %>% 
+    dplyr::select(CHRPOS, Allele1:Metabolite)
+  
+  INTERVAL1_merge <- merge(INTERVAL1, chrpos, by.x = "CHRPOS", all.x = T) 
+  # print(sum(is.na(INTERVAL1_merge$SNP))) # 485 NA observations
+  
+  INTERVAL1_merge <- INTERVAL1_merge[!is.na(INTERVAL1_merge$SNP),]
+
+  INTERVAL1_merge_2 <- merge(INTERVAL1_merge, dt_exom, by.x = "SNP", by.y = "Name", all.x = T)
+  
+  INTERVAL1_merge_2$SNP[which(is.na(INTERVAL1_merge_2$RsID) == F)] <- INTERVAL1_merge_2$RsID[which(is.na(INTERVAL1_merge_2$RsID) == F)]
+  
+  INTERVAL1_rsID[[i]] <-  INTERVAL1_merge_2
+  
+  rm(INTERVAL1, INTERVAL1_merge, INTERVAL1_merge_2)
+}
+
+# check1 <- INTERVAL1_rsID[[2]]
+
+INTERVAL1_rsID_1e_6 <- lapply(INTERVAL1_rsID, function(x){
+  x <- x %>% filter(str_detect(SNP, "^rs")) %>% 
+    filter(pvalue < 1e-6) %>% 
+    select(-c("RsID"))
+}) # select SNPs with pvalue < 1e-6
+
+# colnames(INTERVAL1_rsID_1e_6[[1]])
+# using another scenario 
+INTERVAL1_rsID_5e_8 <- lapply(INTERVAL1_rsID, function(x){
+  x <- x %>% filter(str_detect(SNP, "^rs")) %>% 
+    filter(pvalue < 5e-8) %>% 
+    select(-c("RsID"))
+}) # select SNPs with pvalue < 5e-8
+```
+
+##  1.3 Perform the clumping step
+- Exposure data (UK_Metabolites)
+
+```{r include=FALSE, echo=FALSE}
+## Clump step for exposure
+# untar(tarfile = "./1kg.v3.tgz") # LD refrence panel
+# colnames(INTERVAL1_rsID_1e_6[[1]])
+
+exp.UK.1e6.clump <- lapply(INTERVAL1_rsID_1e_6, function(x){
+  temp <- x %>% rename(rsid = SNP, pval = pvalue)
+  temp1 <- tryCatch({
+     ld_clump(dat = temp, clump_kb = 500, ## 500kb
+              clump_r2 = 0.1, 
+              plink_bin = genetics.binaRies::get_plink_binary(),
+              bfile = "./EUR/")
+  }, error = function(e) {
+    message("Error in ld_clump for dataset: ", e$message)
+    return(NULL) 
+  })
+    return(temp1)
+  })
+
+exp.UK.1e6.clump.cleaned <- exp.UK.1e6.clump[!sapply(exp.UK.1e6.clump, is.null)]
+
+## format the exposure data
+exp.UK.1e6.clump.cleaned <- lapply(exp.UK.1e6.clump.cleaned, function(x){
+  x <-  separate(x, col = CHRPOS, into = c("chr", "bp"), sep = ":")
+})
+
+exp.UK.1e6.clump.cleaned <- lapply(exp.UK.1e6.clump.cleaned, function(x){
+  IV_METABOLITS <- TwoSampleMR::format_data(x, # should be data.frame 
+                                   type= "exposure",
+                                   phenotype_col = "Metabolite",
+                                   snp_col = "rsid",
+                                   beta_col = "Effect",
+                                   se_col = "StdErr",
+                                   eaf_col = "Freq1",
+                                   pval_col = "pval",
+                                   effect_allele_col = "Allele1", # effect allele
+                                   other_allele_col = "Allele2", # other allele
+                                   samplesize_col = "N",
+                                   chr_col = "chr",
+                                   pos_col = "bp") 
+})
+
+save(exp.UK.1e6.clump.cleaned, file = "GWAS_Metabolites/GWAS_Met_UK/INTERVAL_UK_1e-6_clumped_clean.Rdata") # save, after clumping
+```
+
+## 1.4 Outcome data
+- set the eval = False to skip this code chunk, because you can load .Rdata to save time :)
+
+```{r outcome_data, eval= FALSE}
+## outcome1 -------
+out.file = "./GWAS_MASLD"
+# out_GWAS1 <- fread(file = paste0(out.file, "/Biopsy_study/01_Biopsy_NAFLD_GWAS/GCST90011885_buildGRCh37.tsv.gz")) %>% as.data.frame() %>%
+#   dplyr::mutate(cases = 1483,
+#          controls = 17781,
+#          sample_size = 1483+17781,
+#          PHENO = "NAFLD_Biopsy")
+# 
+# colnames(out_GWAS1)[1:11]<- c("SNP", "pvalue", "chrom", "position", "A1", "A2", "OR", "lowci", "highci", "BETA", "SE")
+# 
+# out_GWAS1 <- out_GWAS1 %>% dplyr::select(SNP, pvalue, chrom, position, A1, A2, BETA, SE, cases, controls, sample_size, PHENO)
+# 
+# # outcome2 --------
+# out_GWAS2 <- fread(file = "./GWAS_NAFLD/MVP_Cohort/NAFLD.EUR.MVP.2021.2.txt") %>% as.data.frame()
+# colnames(out_GWAS2)<- c("SNP", "chrom","position","A1", "A2", "EAF", "BETA", "SE", "pvalue",  "sample_size", "OR", "PHENO") 
+# 
+# # outcome3 ---------
+# out_GWAS3 <- fread(file =  paste0(out.file, "/EHR_Cohort/02_Eletronic health record_NAFLD_GWAS/GCST90091033_buildGRCh37.tsv.gz")) %>%
+#   as.data.frame() %>% 
+#   mutate(cases = 8434,
+#         controls = 770180,
+#         sample_size = 8434+770180,
+#         PHENO = "Medical_Record_NAFLD")
+# 
+# colnames(out_GWAS3)[1:9]<- c("SNP", "chrom", "position", "A1", "A2", "EAF","BETA",  "SE" , "pvalue")
+# out_GWAS3 <- out_GWAS3 %>% dplyr::select(SNP, pvalue, chrom, position, A1, A2, BETA, SE, cases, controls, sample_size, PHENO)
+
+load(file = "GWAS_MASLD/GWAS_Outcome.Rdata")
+```
+
+## 1.5 Missing snps in the outcome
+- Look for corresponding proxied SNPs
+
+```{r message=FALSE}
+## Look for the snps need proxied SNP in the exposure, in GWAS outcome1
+snps_need_proxy_UK1 <- lapply(exp.UK.1e6.clump.cleaned, function(x) {
+  find_missing_SNP(exp_dat = x, out_dat = out_GWAS1)
+})
+
+snps_need_proxy_UK2 <- lapply(exp.UK.1e6.clump.cleaned, function(x) {
+  find_missing_SNP(exp_dat = x, out_dat = out_GWAS2)
+})
+
+snps_need_proxy_UK3 <- lapply(exp.UK.1e6.clump.cleaned, function(x) {
+  find_missing_SNP(exp_dat = x, out_dat = out_GWAS3)
+})
+
+out_full1 <- prep_func(snp_proxy = snps_need_proxy_UK1, out_full = out_GWAS1) 
+out_full2 <- prep_func(snp_proxy = snps_need_proxy_UK2, out_full = out_GWAS2)
+out_full3 <- prep_func(snp_proxy = snps_need_proxy_UK3, out_full = out_GWAS3)
+
+# save the outcome after looking for proxies
+# save(out_full1, out_full2, out_full3, file = "GWAS_MASLD/GWAS_Outcome_full_UK_1E_6.Rdata") 
+```
+
+## 1.6 Harmonization
+- `1e-6`
+
+```{r Harmonization}
+load(file = "GWAS_MASLD/GWAS_Outcome_full_UK_1E_6.Rdata")
+load(file = "GWAS_Metabolites/GWAS_Met_UK/INTERVAL_UK_1e-6_clumped_clean.Rdata")
+
+# format outcomes
+Met_Biopsy_NAFLD <- lapply(exp.UK.1e6.clump.cleaned, function(x){
+  # out_full1 as the outcome data
+  Out_result = out_func(out_GWAS = out_full1, snp_exposure = x$SNP) 
+})
+
+Met_cALT_NAFLD <- lapply(exp.UK.1e6.clump.cleaned, function(x){
+  # out_full2 as the outcome data
+  Out_result = out_func(out_GWAS = out_full2, snp_exposure = x$SNP) 
+})
+
+Met_EHR_NAFLD <- lapply(exp.UK.1e6.clump.cleaned, function(x){
+  # out_full3 as the outcome data
+  Out_result = out_func(out_GWAS = out_full3, snp_exposure = x$SNP) 
+})
+
+# save(Met_Biopsy_NAFLD, Met_cALT_NAFLD, Met_EHR_NAFLD, file = "GWAS_Results/Met_NAFLD_Format.Rdata")
+
+### Harmonization 
+# load(file = "GWAS_Results/Met_NAFLD_Format.Rdata")
+
+## Biopsy_NAFLD (Harmonization)
+UK_Biopsy_Harmonized_1e6 <- list()
+for (i in 1:length(Met_Biopsy_NAFLD)) {
+  exp_dat <- exp.UK.1e6.clump.cleaned[[i]] 
+  temp1 <- harmonise_data(exposure_dat = exp_dat, outcome_dat = Met_Biopsy_NAFLD[[i]], action = 2)
+  temp1 <- temp1 %>% 
+    dplyr::filter(mr_keep == TRUE)
+  UK_Biopsy_Harmonized_1e6[[i]] <- temp1
+}
+UK_Biopsy_Harmonized_1e6.2 <- lapply(UK_Biopsy_Harmonized_1e6, fstat_fun)
+
+## MVP_NAFLD (Harmonization)
+UK_MVP_Harmonized_1e6 <- list()
+for (i in 1:length(Met_cALT_NAFLD)) {
+  exp_dat <- exp.UK.1e6.clump.cleaned[[i]]
+  temp1 <- harmonise_data(exposure_dat = exp_dat, outcome_dat = Met_cALT_NAFLD[[i]], action = 2)
+  temp1 <- temp1 %>% 
+    dplyr::filter(mr_keep == TRUE)
+  UK_MVP_Harmonized_1e6[[i]] <- temp1
+}
+UK_MVP_Harmonized_1e6.2 <- lapply(UK_MVP_Harmonized_1e6, fstat_fun)
+
+# EHR_NAFLD (Harmonization)
+UK_EHR_Harmonized_1e6 <- list()
+for (i in 1:length(Met_EHR_NAFLD)) {
+  exp_dat <- exp.UK.1e6.clump.cleaned[[i]]
+  temp1 <- harmonise_data(exposure_dat = exp_dat, outcome_dat = Met_EHR_NAFLD[[i]], action = 2)
+  temp1 <- temp1 %>% 
+    dplyr::filter(mr_keep == TRUE)
+  UK_EHR_Harmonized_1e6[[i]] <- temp1
+}
+
+UK_EHR_Harmonized_1e6.2 <- lapply(UK_EHR_Harmonized_1e6, fstat_fun)
+
+save(UK_Biopsy_Harmonized_1e6.2, 
+     UK_MVP_Harmonized_1e6.2, 
+     UK_EHR_Harmonized_1e6.2, 
+     file = "GWAS_Results/UK_NAFLD_1e6_Harmonization.Rdata")
+```
+
+## 1.7 MR Analysis
+- MR (IVW method)
+
+```{r MR_analysis, message=FALSE}
+load(file = "UK_NAFLD_1e6_Harmonization.Rdata")
+
+## MR for Biopsy data
+for (i in 1:length(UK_Biopsy_Harmonized_1e6.2)) {
+  UK_Biopsy_Harmonized_1e6.2[[i]] <- UK_Biopsy_Harmonized_1e6.2[[i]]  %>% 
+    filter(pval.outcome > 5e-8)
+}
+
+# remove the rsID (rs1883025) for the GPC metabolites (didnot change the Egger intercept)
+# for (i in 1:length(UK_Biopsy_Harmonized_1e6.2)) {
+#   # i = 1
+#   data1 <- UK_Biopsy_Harmonized_1e6.2[[i]]
+#   if (data1$exposure[1] == "M52682"){
+#      # Check the Egger intercept test again
+#      UK_Biopsy_Harmonized_1e6.2[[i]] <- data1  %>% filter(SNP != "rs118146573")
+#   } 
+# }
+
+UK_to_Biopsy_mr_res_1e6 <- mr_keyong(dat = UK_Biopsy_Harmonized_1e6.2) 
+UK_to_Biopsy_mr_res_1e6_full <- do.call(rbind, UK_to_Biopsy_mr_res_1e6) 
+UK_to_Biopsy_mr_res_1e6_full %>% 
+  write.xlsx(here::here("GWAS_Results/UK_to_Biopsy_mr_res_1e6_full.xlsx"))
+
+UK_to_Biopsy_mr_res_1e6_full_fdr <- UK_to_Biopsy_mr_res_1e6_full %>% 
+  filter(method == "Inverse variance weighted" | method == "Wald ratio") %>% 
+  dplyr::mutate(FDR = p.adjust(pval, method = "fdr")) 
+UK_to_Biopsy_mr_res_1e6_full_fdr %>% 
+  write.xlsx(here::here("GWAS_Results/UK_to_Biopsy_mr_res_1e6_fdr.xlsx"))
+
+UK_to_Biopsy_mr_res_1e6_full_correct <- UK_to_Biopsy_mr_res_1e6_full_fdr %>% 
+  filter(FDR < 0.05) # BH correction
+dim(UK_to_Biopsy_mr_res_1e6_full_correct) # 0 metabolites
+
+## MR for UK-MVP 
+for (i in 1:length(UK_MVP_Harmonized_1e6.2)) {
+  UK_MVP_Harmonized_1e6.2[[i]] <- UK_MVP_Harmonized_1e6.2[[i]]  %>% 
+    filter(pval.outcome > 5e-8)
+}
+
+# remove the rsID 
+# for (i in 1:length(UK_MVP_Harmonized_1e6.2)) {
+#   UK_MVP_Harmonized_1e6.2[[i]] <- UK_MVP_Harmonized_1e6.2[[i]]  %>% 
+#      filter(SNP != "rs1260326")
+# }
+
+# exclude the empty data frame from the list (nrow == 0 then exclude)
+UK_MVP_Harmonized_1e6.2 = UK_MVP_Harmonized_1e6.2[!sapply(UK_MVP_Harmonized_1e6.2, function(x) nrow(x) == 0)] 
+UK_to_MVP_mr_res_1e6 <- mr_keyong(UK_MVP_Harmonized_1e6.2)
+UK_to_MVP_mr_res_1e6_full <- do.call(rbind, UK_to_MVP_mr_res_1e6) 
+UK_to_MVP_mr_res_1e6_full %>% 
+  write.xlsx(here::here("GWAS_Results/UK_to_MVP_mr_res_1e6_full.xlsx"))
+
+UK_to_MVP_mr_res_1e6_full_fdr <- UK_to_MVP_mr_res_1e6_full %>% 
+  filter(method == "Inverse variance weighted" | method == "Wald ratio") %>% 
+  dplyr::mutate(FDR = p.adjust(pval, method = "fdr")) 
+UK_to_MVP_mr_res_1e6_full_fdr %>%
+  write.xlsx(here::here("GWAS_Results/UK_to_MVP_mr_res_1e6_fdr_check.xlsx"))
+
+UK_to_MVP_mr_res_1e6_full_correct <- UK_to_MVP_mr_res_1e6_full %>% 
+  filter(method == "Inverse variance weighted" | method == "Wald ratio") %>% 
+  dplyr::mutate(FDR = p.adjust(pval, method = "fdr")) %>% 
+  filter(FDR < 0.05) # BH correction
+dim(UK_to_MVP_mr_res_1e6_full_correct) # 8 metabolites
+
+##### MR for EHR data 
+for (i in 1:length(UK_EHR_Harmonized_1e6.2)) {
+  UK_EHR_Harmonized_1e6.2[[i]] <- UK_EHR_Harmonized_1e6.2[[i]]  %>% 
+    filter(pval.outcome > 5e-8)
+}
+
+# remove the rsID 
+# for (i in 1:length(UK_EHR_Harmonized_1e6.2)) {
+#   UK_EHR_Harmonized_1e6.2[[i]] <- UK_EHR_Harmonized_1e6.2[[i]]  %>% 
+#      filter(SNP != "rs1260326")
+# }
+
+## MR for EHR data
+UK_to_EHR_mr_res_1e6 <- mr_keyong(UK_EHR_Harmonized_1e6.2)
+UK_to_EHR_mr_res_1e6_full <- do.call(rbind, UK_to_EHR_mr_res_1e6) 
+UK_to_EHR_mr_res_1e6_full %>% 
+  write.xlsx(here::here("GWAS_Results/UK_to_EHR_mr_res_1e6_full.xlsx"))
+
+UK_to_EHR_mr_res_1e6_full_fdr <- UK_to_EHR_mr_res_1e6_full %>% 
+  filter(method == "Inverse variance weighted" | method == "Wald ratio") %>% 
+  dplyr::mutate(FDR = p.adjust(pval, method = "fdr")) 
+
+# UK_to_EHR_mr_res_1e6_full_fdr %>% 
+#   write.xlsx(here::here("GWAS_Results/UK_to_EHR_mr_res_1e6_fdr.xlsx"))
+
+UK_to_EHR_mr_res_1e6_full_correct <- UK_to_EHR_mr_res_1e6_full %>% 
+  filter(method == "Inverse variance weighted" | method == "Wald ratio") %>% 
+  dplyr::mutate(FDR = p.adjust(pval, method = "fdr")) %>% 
+  filter(FDR < 0.05) # BH correction
+dim(UK_to_EHR_mr_res_1e6_full_correct) # 0 metabolites
+
+## save results
+UK_to_NAFLD_1e6 <- list(UK_to_Biopsy_mr_res_1e6_full = UK_to_Biopsy_mr_res_1e6_full,
+                      UK_to_Biopsy_mr_res_1e6_full_correct = UK_to_Biopsy_mr_res_1e6_full_correct,
+                      UK_to_MVP_mr_res_1e6_full = UK_to_MVP_mr_res_1e6_full,
+                      UK_to_MVP_mr_res_1e6_full_correct = UK_to_MVP_mr_res_1e6_full_correct,
+                      UK_to_EHR_mr_res_1e6_full = UK_to_EHR_mr_res_1e6_full,
+                      UK_to_EHR_mr_res_1e6_full_correct = UK_to_EHR_mr_res_1e6_full_correct)
+
+save(UK_to_NAFLD_1e6, file = "GWAS_Results/UK_to_NAFLD_1e6_Res.Rdata")
+
+UK_to_NAFLD_1e6_fdr <- list(UK_to_Biopsy_mr_res_1e6_fdr = UK_to_Biopsy_mr_res_1e6_full_fdr,
+                              UK_to_MVP_mr_res_1e6_fdr = UK_to_MVP_mr_res_1e6_full_fdr,
+                              UK_to_EHR_mr_res_1e6_fdr = UK_to_EHR_mr_res_1e6_full_fdr)
+file_names <- c(
+  "GWAS_Results/UK_to_Biopsy_mr_res_1e6_fdr.xlsx",
+  "GWAS_Results/UK_to_MVP_mr_res_1e6_fdr.xlsx",
+  "GWAS_Results/UK_to_EHR_mr_res_1e6_fdr.xlsx"
+)
+
+# Use sapply to process and save each data frame
+sapply(seq_along(UK_to_NAFLD_1e6_fdr), function(i) {
+  data <- UK_to_NAFLD_1e6_fdr[[i]] %>% select(exposure, outcome, method, nsnp, pval, FDR, Q, Q_pval, or, or_lci95, or_uci95) |> 
+    # format FDR
+    mutate(FDR = format(FDR, scientific = FALSE, digits = 2)) |>  
+    # format pval
+    mutate(pval = format(pval, scientific = FALSE, digits = 2)) |> 
+    mutate(or = format(or, scientific = FALSE, digits = 2)) |> 
+    mutate(or_lci95 = format(or_lci95, scientific = FALSE, digits = 2)) |> 
+    mutate(or_uci95 = format(or_uci95, scientific = FALSE, digits = 2)) |> 
+    # combine or, or_lci95, or_uci95
+    mutate(or_combined = paste(or, " (", or_lci95, "-", or_uci95, ")", sep = ""))
+  
+  write.xlsx(data, file = file_names[i])
+})
+
+```
+
+## 1.8 Metabolites Name Annotations
+- Combination of the name of metabolites
+
+```{r Metabolites}
+Metabo_list <- read.xlsx(xlsxFile = "Metabolite_list_Keyong_v2.xlsx", sheet = 2)
+Metabo_list$MA_code <- paste0("M", Metabo_list$MB_ID)
+# Metabo_list <- subset(Metabo_list, Metabo_list$MA_code != "MNA")
+
+# UK_to_Biopsy_mr_res_1e6_full <-  merge(UK_to_Biopsy_mr_res_1e6_full, Metabo_list, by.x = "exposure", by.y = "MA_code", all.x = T)
+# UK_to_MVP_mr_res_1e6_full <- merge(UK_to_MVP_mr_res_1e6_full, Metabo_list, by.x = "exposure", by.y = "MA_code", all.x = T)
+# UK_to_EHR_mr_res_1e6_full <- merge(UK_to_EHR_mr_res_1e6_full, Metabo_list, by.x = "exposure", by.y = "MA_code", all.x = T)
+
+merge(UK_to_Biopsy_mr_res_1e6_full, Metabo_list,  by.x = "exposure", by.y = "MA_code", all.x = T) %>% 
+  write.xlsx(here::here("GWAS_Results/UK_to_Biopsy_mr_res_1e6_full.xlsx"))
+
+merge(UK_to_MVP_mr_res_1e6_full, Metabo_list,  by.x = "exposure", by.y = "MA_code", all.x = T) %>% 
+  write.xlsx(here::here("GWAS_Results/UK_to_MVP_mr_res_1e6_full.xlsx"))
+
+merge(UK_to_EHR_mr_res_1e6_full, Metabo_list,  by.x = "exposure", by.y = "MA_code", all.x = T) %>% 
+  write.xlsx(here::here("GWAS_Results/UK_to_EHR_mr_res_1e6_full.xlsx"))
+```
+
+
+
+
+
+
+

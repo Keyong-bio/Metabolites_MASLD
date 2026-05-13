@@ -1,0 +1,839 @@
+---
+title: "03_Sensitivity_Analysis"
+author: "Keyong"
+date: "2024-04-25"
+output: 
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    number_sections: true
+    theme: paper
+    highlight: zenburn
+    df_print: paged
+  editor_options:
+    chunk_output_type: inline
+    fontsize: 10pt
+---
+
+# Load in packages
+```{r}
+library(pacman)
+pacman::p_load(data.table, ieugwasr, openxlsx, dplyr,
+       compareGroups, ggplot2, TwoSampleMR, LDlinkR,
+       reshape2, # melt dataset
+       ggcorrplot, # create the correlation matrix
+       ggforestplot, # For forest plots of metabolites
+       broom, # for nice output
+       glmnet, # LASSO regression
+       tableone, # Descriptive 
+       stringr,
+       tidyr, gwasrapidd)
+```
+
+# Remove SNPs associated with outcome
+- as sensitivity analysis
+- run the MR analysis again (-> Use as the primary analysis)
+
+```{r sensitivity_analysis, message=FALSE}
+load(file = "UK_NAFLD_1e6_Harmonization.Rdata")
+load(file = "CLSA_NAFLD_1e6_Harmonization.Rdata")
+load(file = "UK_NAFLD_5e8_Harmonization.Rdata")
+load(file = "CLSA_NAFLD_5e8_Harmonization.Rdata")
+
+new_list <- list(CLSA_Biopsy_Harmonized_1e6.2, CLSA_Biopsy_Harmonized_5e8.2,
+                 CLSA_MVP_Harmonized_1e6.2, CLSA_MVP_Harmonized_5e8.2,
+                 CLSA_EHR_Harmonized_1e6.2, CLSA_EHR_Harmonized_5e8.2,
+                 UK_Biopsy_Harmonized_1e6.2, UK_Biopsy_Harmonized.5e8.2,
+                 UK_MVP_Harmonized_1e6.2, UK_MVP_Harmonized.5e8.2,
+                 UK_EHR_Harmonized_1e6.2, UK_EHR_Harmonized_5e8.2)
+
+new_list_2_name <- c('CLSA_Biopsy_Harmonized_1e6.sens', 'CLSA_Biopsy_Harmonized_5e8.sens',
+                 'CLSA_MVP_Harmonized_1e6.sens', 'CLSA_MVP_Harmonized_5e8.sens',
+                 'CLSA_EHR_Harmonized_1e6.sens', 'CLSA_EHR_Harmonized_5e8.sens',
+                 'UK_Biopsy_Harmonized_1e6.sens', 'UK_Biopsy_Harmonized.5e8.sens',
+                 'UK_MVP_Harmonized_1e6.sens', 'UK_MVP_Harmonized.5e8.sens',
+                 'UK_EHR_Harmonized_1e6.sens', 'UK_EHR_Harmonized_5e8.sens')
+
+## remove the SNPs
+library(glue)
+
+new_list_2 <- vector("list", length(new_list))
+for (i in 1:length(new_list)) {
+  new_list_2[[i]] <- lapply(new_list[[i]], function(x) {
+  x[x$pval.outcome > 5e-8, ]
+})
+}
+names(new_list_2) <- new_list_2_name
+
+MR_fun <- function(dat){
+  MR_res <- mr_keyong(dat = dat)
+  MR_res_full <- do.call(rbind, MR_res)
+  MR_res_full_correct <- MR_res_full %>% 
+    filter(method == "Inverse variance weighted" | method == "Wald ratio") %>% 
+    dplyr::mutate(FDR = p.adjust(pval, method = "fdr")) %>% 
+    filter(FDR < 0.05) # BH correction
+  
+  MR_res_list = list(MR_res_full, MR_res_full_correct)
+  return(MR_res_list)
+}
+
+CLSA_to_Biopsy_mr_res_1e6_sen <- MR_fun(dat = new_list_2[[1]])
+CLSA_to_Biopsy_mr_res_5e8_sen <- MR_fun(dat = new_list_2[[2]])
+
+CLSA_to_MVP_mr_res_1e6_sen <- MR_fun(dat = new_list_2[[3]])
+# remove the null data frames
+CLSA_to_MVP_mr_res_5e8_sen <- MR_fun(dat =  new_list_2[[4]][lapply(new_list_2[[4]], nrow) > 0]) 
+
+CLSA_to_EHR_mr_res_1e6_sen <- MR_fun(dat = new_list_2[[5]])
+CLSA_to_EHR_mr_res_5e8_sen <- MR_fun(dat = new_list_2[[6]])
+
+UK_to_Biopsy_mr_res_1e6_sen <- MR_fun(dat = new_list_2[[7]])
+UK_to_Biopsy_mr_res_5e8_sen <- MR_fun(dat = new_list_2[[8]])
+
+# remove the null data frames
+UK_to_MVP_mr_res_1e6_sen <- MR_fun(dat = new_list_2[[9]][lapply(new_list_2[[9]], nrow) > 0]) 
+UK_to_MVP_mr_res_5e8_sen <- MR_fun(dat = new_list_2[[10]][lapply(new_list_2[[10]], nrow) > 0]) 
+
+UK_to_EHR_mr_res_1e6_sen <- MR_fun(dat = new_list_2[[11]])
+UK_to_EHR_mr_res_5e8_sen <- MR_fun(dat = new_list_2[[12]])
+
+save(CLSA_to_Biopsy_mr_res_1e6_sen, CLSA_to_Biopsy_mr_res_5e8_sen,
+     CLSA_to_MVP_mr_res_1e6_sen, CLSA_to_MVP_mr_res_5e8_sen,
+     CLSA_to_EHR_mr_res_1e6_sen, CLSA_to_EHR_mr_res_5e8_sen,
+     UK_to_Biopsy_mr_res_1e6_sen, UK_to_Biopsy_mr_res_5e8_sen,
+     UK_to_MVP_mr_res_1e6_sen, UK_to_MVP_mr_res_5e8_sen,
+     UK_to_EHR_mr_res_1e6_sen, UK_to_EHR_mr_res_5e8_sen, 
+     file = "GWAS_Results/CLSA_UK_MASLD_Sensitivity.Rdata")
+```
+
+# PART1 -----------------------------------
+# 1. 1e6 results (UK + CLSA)
+```{r sensitivity_analysis, message=FALSE}
+load("GWAS_Results/CLSA_UK_MASLD_Sensitivity.Rdata")
+
+Met_1e6_CLSA_sen <- bind_rows(CLSA_to_Biopsy_mr_res_1e6_sen[[1]],
+                          CLSA_to_MVP_mr_res_1e6_sen[[1]],
+                          CLSA_to_EHR_mr_res_1e6_sen[[1]]) %>% 
+  mutate(exposure = tolower(exposure))
+write.xlsx(Met_1e6_CLSA_sen, file = "GWAS_Results/Met_1e6_CLSA_sen.xlsx", rowNames = F)
+
+Met_1e6_CLSA_sen_fdr_all <- Met_1e6_CLSA_sen %>% 
+  filter(method == "Inverse variance weighted" | method == "Wald ratio") %>% 
+  dplyr::mutate(FDR = p.adjust(pval, method = "fdr")) %>% 
+  select(-c("b", "se", "E_se_i", "lo_ci", "up_ci",  "Egger_intercept","E_pval_i")) %>% 
+  mutate(OR_CI = sprintf("%.2f (%.2f,%.2f)", or, or_lci95, or_uci95))
+
+write.xlsx(Met_1e6_CLSA_sen_fdr_all, file = "GWAS_Results/Met_1e6_CLSA_sen_fdr_all.xlsx")
+
+Met_1e6_CLSA_sen_fdr <- bind_rows(CLSA_to_Biopsy_mr_res_1e6_sen[[2]],
+                          CLSA_to_MVP_mr_res_1e6_sen[[2]],
+                          CLSA_to_EHR_mr_res_1e6_sen[[2]]) %>% 
+  mutate(exposure = tolower(exposure))
+
+## UK metabolite names 
+Metabo_list <- read.xlsx(xlsxFile = "Metabolite_list_Keyong_v2.xlsx", sheet = 2)
+Metabo_list$MA_code <- paste0("M", Metabo_list$MB_ID)
+
+Met_1e6_UK_sen <- bind_rows(UK_to_Biopsy_mr_res_1e6_sen[[1]],
+                        UK_to_MVP_mr_res_1e6_sen[[1]],
+                        UK_to_EHR_mr_res_1e6_sen[[1]]) %>% 
+  merge(Metabo_list, by.x = "exposure", by.y = "MA_code", all.x = T) %>% 
+  mutate(CHEMICAL_NAME = tolower(CHEMICAL_NAME)) %>% 
+  relocate(CHEMICAL_NAME)  %>% 
+  select(-c("exposure", "MB_ID")) %>% 
+  rename(exposure = CHEMICAL_NAME)
+
+write.xlsx(Met_1e6_UK_sen, file = "GWAS_Results/Met_1e6_UK_sen.xlsx", rowNames = F)
+
+Met_1e6_UK_sen_fdr_all <- Met_1e6_UK_sen %>% 
+  filter(method == "Inverse variance weighted" | method == "Wald ratio") %>% 
+  dplyr::mutate(FDR = p.adjust(pval, method = "fdr")) %>% 
+  select(-c("b", "se", "E_se_i", "lo_ci", "up_ci",  "Egger_intercept","E_pval_i")) %>% 
+  mutate(OR_CI = sprintf("%.2f (%.2f,%.2f)", or, or_lci95, or_uci95))
+write.xlsx(Met_1e6_UK_sen_fdr_all, file = "GWAS_Results/Met_1e6_UK_sen_fdr_all.xlsx")
+
+Met_1e6_UK_sen_fdr <- bind_rows(UK_to_Biopsy_mr_res_1e6_sen[[2]],
+                        UK_to_Biopsy_mr_res_1e6_sen[[2]],
+                        UK_to_Biopsy_mr_res_1e6_sen[[2]]) %>% 
+  merge(Metabo_list, by.x = "exposure", by.y = "MA_code", all.x = T) %>% 
+  mutate(CHEMICAL_NAME = tolower(CHEMICAL_NAME)) %>% 
+  relocate(CHEMICAL_NAME)  %>% 
+  select(-c("exposure", "MB_ID")) %>% 
+  rename(exposure = CHEMICAL_NAME)
+
+Vars2 = intersect(Met_1e6_CLSA_sen$exposure, Met_1e6_UK_sen$exposure) 
+print(length(Vars2))# 58 metabolites
+
+Met_1e6_CLSA_select_sen <- Met_1e6_CLSA_sen %>% 
+  filter(exposure %in% Vars2) %>% 
+  dplyr::mutate(Source = "CLSA")
+
+Met_1e6_UK_select_sen <- Met_1e6_UK_sen %>% 
+  filter(exposure %in% Vars2)%>% 
+  dplyr::mutate(Source = "UK")
+
+Met_1e6_res_sen = rbind(Met_1e6_CLSA_select_sen, Met_1e6_UK_select_sen)
+table(Met_1e6_res_sen$method)
+
+### those only with Wald ratio metabolites 
+v1 <- unique(Met_1e6_res_sen[Met_1e6_res_sen$method %in%  c("Wald ratio"),]$exposure)
+print(length(v1))# 11 metabolites
+
+### those Inverse variance weighted metabolites 
+Met_1e6_res_sen$method[Met_1e6_res_sen$method == "Wald ratio"] <- "Inverse variance weighted"
+v2 <- unique(Met_1e6_res_sen[Met_1e6_res_sen$method %in%  c("Inverse variance weighted"),]$exposure) # 58
+
+meta_ivw_1e6_sen <- data.frame()
+for (i in 1:length(v2)) {
+  # i = 1
+  x = meta_func(data =  Met_1e6_res_sen,
+                method_varname = 'Inverse variance weighted', exp_varname = v2[[i]])
+  meta_ivw_1e6_sen = rbind(x, meta_ivw_1e6_sen)
+}
+
+meta_ivw_1e6_sen$p.random.fdr <- p.adjust(meta_ivw_1e6_sen$pval.random, method = "fdr")
+meta_ivw_1e6_sen$p.random.fdr.sig <- ifelse(meta_ivw_1e6_sen$p.random.fdr < .05, "*", "")
+table(meta_ivw_1e6_sen$p.random.fdr.sig) # 4
+
+meta_ivw_1e6_sen[meta_ivw_1e6_sen$p.random.fdr.sig == "*",]$exposure
+```
+
+# Run the IVW FDR all 
+
+```{r sensitivity_analysis, message=FALSE}
+Met_1e6_CLSA_sen_fdr_all$Source = "CLSA"
+Met_1e6_UK_sen_fdr_all$Source = "UK"
+ 
+Met_1e6_res_sen_fdr_all <- rbind(Met_1e6_CLSA_sen_fdr_all, Met_1e6_UK_sen_fdr_all)
+
+meta_ivw_1e6_sen_plt <- Met_1e6_res_sen_fdr_all %>% 
+  select(exposure, outcome, Source,  nsnp, or, or_lci95, or_uci95, FDR) %>% 
+  filter(exposure %in% c('1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)', 
+                         'gamma-glutamylglutamate', 
+                         'n-acetyltyrosine', 
+                         'cysteine-glutathione disulfide')) %>% 
+  mutate(outcome = factor(outcome, levels = c('NAFLD_Biopsy', 'NAFLD_MVP_cohort', 'Medical_Record_NAFLD'))) %>% 
+  arrange(exposure, Source, outcome)
+
+library(tableHTML)
+tableHTML(meta_ivw_1e6_sen_plt, round = 3)
+
+write.xlsx(meta_ivw_1e6_sen_plt, file = "GWAS_Results/meta_ivw_1e6_sen_plt.xlsx")
+
+meta_ivw_1e6_sen_plt2 <- meta_ivw_1e6_sen[meta_ivw_1e6_sen$p.random.fdr.sig == "*",]
+meta_ivw_1e6_sen_plt2 %>% 
+  select(exposure, method, p.random.fdr, OR.random, OR_lower.random, OR_upper.random)
+```
+
+# 2. 5e8 results (UK + CLSA)
+
+```{r}
+
+Met_5e8_CLSA_sen <- bind_rows(CLSA_to_Biopsy_mr_res_5e8_sen[[1]],
+                          CLSA_to_MVP_mr_res_5e8_sen[[1]],
+                          CLSA_to_EHR_mr_res_5e8_sen[[1]]) %>% 
+  mutate(exposure = tolower(exposure))
+
+# write.xlsx(Met_5e8_CLSA_sen, file = "Results/Met_5e8_CLSA_sen.xlsx", rowNames = F)
+
+Met_5e8_CLSA_sen_fdr_all <- Met_5e8_CLSA_sen %>% 
+  filter(method == "Inverse variance weighted" | method == "Wald ratio") %>% 
+  dplyr::mutate(FDR = p.adjust(pval, method = "fdr")) %>% 
+  select(-c("b", "se", "E_se_i", "lo_ci", "up_ci",  "Egger_intercept","E_pval_i")) %>% 
+  mutate(OR_CI = sprintf("%.2f (%.2f,%.2f)", or, or_lci95, or_uci95))
+
+Met_5e8_UK_sen <- bind_rows(UK_to_Biopsy_mr_res_5e8_sen[[1]],
+                        UK_to_MVP_mr_res_5e8_sen[[1]],
+                        UK_to_EHR_mr_res_5e8_sen[[1]]) %>% 
+  merge(Metabo_list, by.x = "exposure", by.y = "MA_code", all.x = T) %>% 
+  mutate(CHEMICAL_NAME = tolower(CHEMICAL_NAME)) %>% 
+  relocate(CHEMICAL_NAME) %>% 
+  select(-c("exposure", "MB_ID")) %>% 
+  rename(exposure = CHEMICAL_NAME)
+# write.xlsx(Met_5e8_UK_sen, file = "Results/Met_5e8_UK_sen.xlsx", rowNames = F)
+
+Met_5e8_UK_sen_fdr_all <- Met_5e8_UK_sen %>% 
+  filter(method == "Inverse variance weighted" | method == "Wald ratio") %>% 
+  dplyr::mutate(FDR = p.adjust(pval, method = "fdr")) %>% 
+  select(-c("b", "se", "E_se_i", "lo_ci", "up_ci",  "Egger_intercept","E_pval_i")) %>% 
+  mutate(OR_CI = sprintf("%.2f (%.2f,%.2f)", or, or_lci95, or_uci95))
+
+Vars2 = intersect(Met_5e8_CLSA_sen$exposure, Met_5e8_UK_sen$exposure) 
+print(length(Vars2))# 41 metabolites
+
+Met_5e8_CLSA_sen_fdr_all$Source = "CLSA"
+Met_5e8_UK_sen_fdr_all$Source = "UK"
+
+## combine the fdr all from CLSA and UK 
+Met_5e8_res_sen_fdr_all <- rbind(Met_5e8_CLSA_sen_fdr_all, Met_5e8_UK_sen_fdr_all)
+
+Met_5e8_CLSA_select_sen <- Met_5e8_CLSA_sen %>% 
+  filter(exposure %in% Vars2) %>% 
+  dplyr::mutate(Source = "CLSA")
+
+Met_5e8_UK_select_sen <- Met_5e8_UK_sen %>% 
+  filter(exposure %in% Vars2)%>% 
+  dplyr::mutate(Source = "UK")
+
+Met_5e8_res_sen = rbind(Met_5e8_CLSA_select_sen, Met_5e8_UK_select_sen)
+
+# write.xlsx(Met_5e8_res_sen, file = "Results/Met_5e8_res_sen.xlsx", rowNames = F)
+
+### those only with Wald ratio metabolites 
+v1 <- unique(Met_5e8_res_sen[Met_5e8_res_sen$method %in%  c("Wald ratio"),]$exposure) 
+print(length(v1)) # 20
+
+### those Inverse variance weighted metabolites 
+Met_5e8_res_sen$method[Met_5e8_res_sen$method == "Wald ratio"] <- "Inverse variance weighted"
+v2 <- unique(Met_5e8_res_sen[Met_5e8_res_sen$method %in%  c("Inverse variance weighted"),]$exposure) 
+print(length(v2)) # 41
+
+meta_ivw_5e8_sen <- data.frame()
+for (i in 1:length(v2)) {
+  x = meta_func(data = Met_5e8_res_sen,method_varname = 'Inverse variance weighted', exp_varname = v2[[i]])
+  meta_ivw_5e8_sen = rbind(x, meta_ivw_5e8_sen)
+}
+
+meta_ivw_5e8_sen$p.random.fdr<- p.adjust(meta_ivw_5e8_sen$pval.random, method = "fdr")
+meta_ivw_5e8_sen$p.random.fdr.sig <- ifelse(meta_ivw_5e8_sen$p.random.fdr < .05, "*", "")
+table(meta_ivw_5e8_sen$p.random.fdr.sig) # 9
+
+meta_ivw_5e8_sen[meta_ivw_5e8_sen$p.random.fdr.sig == "*",]$exposure
+```
+
+# 3. Select significant metabolites in both scenarios
+
+```{r}
+meta_ivw_1e6_sen_plt <- Met_1e6_res_sen_fdr_all %>% 
+  select(exposure, outcome, Source,  nsnp, or, or_lci95, or_uci95, FDR) %>% 
+  filter(exposure %in% c('1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)', 'gamma-glutamylglutamate', 
+                         'n-acetyltyrosine', 'cysteine-glutathione disulfide')) %>% 
+  mutate(outcome = factor(outcome, levels = c('NAFLD_Biopsy', 'NAFLD_MVP_cohort', 'Medical_Record_NAFLD'))) %>% 
+  arrange(exposure, Source, outcome)
+
+meta_ivw_5e8_sen_plt <- Met_5e8_res_sen_fdr_all %>% 
+  select(exposure, outcome, Source,  nsnp, or, or_lci95, or_uci95, FDR) %>% 
+  filter(exposure %in% c('1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)', 
+                         'cysteine-glutathione disulfide')) %>% 
+  mutate(outcome = factor(outcome, levels = c('NAFLD_Biopsy', 'NAFLD_MVP_cohort', 'Medical_Record_NAFLD'))) %>% 
+  arrange(exposure, Source, outcome)
+
+tableHTML(meta_ivw_5e8_sen_plt, round = 3)
+
+# write.xlsx(meta_ivw_5e8_sen_plt, file = "meta_ivw_5e8_sen_plt.xlsx")
+
+meta_ivw_5e8_sen[meta_ivw_5e8_sen$p.random.fdr.sig == "*",] %>% 
+  select(exposure, method, p.random.fdr, OR.random, OR_lower.random, OR_upper.random) %>% 
+  filter(exposure %in% c("cysteine-glutathione disulfide", 
+                         "1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)"))
+
+```
+
+# 4. Plot the Volcano plot
+
+```{r}
+library(ggrepel)
+theme_set(theme_bw() +
+            theme(
+              axis.title.x = element_text(hjust = 0.5, margin = margin(20,0,0,0), 
+                                          size = rel(1.1), color = 'black'),
+              axis.title.y = element_text(margin = margin(20,0,0,0), 
+                                          size = rel(1.1), color = 'black'),
+              legend.position = "bottom"
+            ))
+
+p1_sen = volcano_p(data = meta_ivw_1e6_sen, sensitivity_analysis = "IVW", method = "random_effect", pvalue_threshold = '1e-6')
+p1_sen
+
+ggsave(p1_sen, filename = "Results/1e_6_ivw_meta_analysis.pdf", width = 10, height = 10)
+```
+
+# sensivity analysis
+
+```{r}
+p2_sen = volcano_p(data = meta_ivw_5e8_sen, sensitivity_analysis = "IVW", method = "random_effect", pvalue_threshold = '5e-8') + ylim(0, 2.5)
+p2_sen
+
+ggsave(p2_sen, filename = "Results/5e_8_ivw_meta_analysis.pdf", width = 10, height = 10)
+p2_sen
+```
+
+# PART2 -----------------------------------
+# II. MR-PRESSO analysis 
+- sensitivity analysis
+
+```{r MR-PRESSO}
+source('Functions.R')
+
+load(file = "UK_NAFLD_1e6_Harmonization.Rdata")
+load(file = "CLSA_NAFLD_1e6_Harmonization.Rdata")
+load(file = "UK_NAFLD_5e8_Harmonization.Rdata")
+load(file = "CLSA_NAFLD_5e8_Harmonization.Rdata")
+
+new_list <- list(CLSA_Biopsy_Harmonized_1e6.2, CLSA_Biopsy_Harmonized_5e8.2,
+                 CLSA_MVP_Harmonized_1e6.2, CLSA_MVP_Harmonized_5e8.2,
+                 CLSA_EHR_Harmonized_1e6.2, CLSA_EHR_Harmonized_5e8.2,
+                 UK_Biopsy_Harmonized_1e6.2, UK_Biopsy_Harmonized.5e8.2,
+                 UK_MVP_Harmonized_1e6.2, UK_MVP_Harmonized.5e8.2,
+                 UK_EHR_Harmonized_1e6.2, UK_EHR_Harmonized_5e8.2)
+
+# for (i in 1:length(UK_MVP_Harmonized.5e8.2)) {
+#   UK_MVP_Harmonized.5e8.2[[i]] <- UK_MVP_Harmonized.5e8.2[[i]]  %>% 
+#     filter(pval.outcome > 5e-8)
+# }
+
+
+# map function to the new_list
+library(purrr)
+
+# remove the snps with significance with outcome
+new_list2 <- map(new_list, function(x){
+  
+  # map through each nested list element
+  map(x, function(df) {
+    # select based on pval.outcome
+    ft_df <- df %>% filter(pval.outcome > 5e-8)
+    
+    if (nrow(ft_df) > 0) {
+      return(ft_df)
+    } else {
+      return(NULL)
+    }
+  }) %>% 
+    keep(~!is.null(.)) # remove the empty data frame using keep function, remove the NULL element
+}) %>% 
+  # rename the list 
+  set_names(c("CLSA_Biopsy_Harmonized_1e6.2", "CLSA_Biopsy_Harmonized_5e8.2",
+                 "CLSA_MVP_Harmonized_1e6.2", "CLSA_MVP_Harmonized_5e8.2",
+                 "CLSA_EHR_Harmonized_1e6.2", "CLSA_EHR_Harmonized_5e8.2",
+                 "UK_Biopsy_Harmonized_1e6.2", "UK_Biopsy_Harmonized.5e8.2",
+                 "UK_MVP_Harmonized_1e6.2", "UK_MVP_Harmonized.5e8.2",
+                 "UK_EHR_Harmonized_1e6.2", "UK_EHR_Harmonized_5e8.2")) 
+
+# for CLSA_EHR_Harmonized_1e6.2 and CLSA_EHR_Harmonized_5e8.2, remove the rs1260326
+for (i in 1:length(CLSA_EHR_Harmonized_5e8.2)) {
+  CLSA_EHR_Harmonized_5e8.2[[i]] <- CLSA_EHR_Harmonized_5e8.2[[i]]  %>% 
+     filter(SNP != "rs1260326")
+}
+
+for (i in 1:length(CLSA_EHR_Harmonized_1e6.2)) {
+  CLSA_EHR_Harmonized_1e6.2[[i]] <- CLSA_EHR_Harmonized_1e6.2[[i]]  %>% 
+     filter(SNP != "rs1260326")
+}
+
+# Apply the function to each list
+library(purrr)
+mr_presso_results <- map(new_list2, ~ {
+  map(.x, ~ {
+    mr_presso_deng_v2(dat = .x,
+                      EXPOSURE = .x$exposure[1], 
+                      OUTCOME = .x$outcome[1])
+  })
+})
+
+# flattened_list <- unlist(mr_presso_results, recursive = TRUE, use.names = T)
+# save(mr_presso_results, file = 'Results/mr_presso_results.Rdata')
+
+save(mr_presso_results, file = 'GWAS_Results/MR_presso_results.Rdata')
+
+# 1. load(file = "Results/mr_presso_results.Rdata")
+load(file = "GWAS_Results/MR_presso_results.Rdata")
+
+mr_presso_results_combined <- do.call(rbind, lapply(mr_presso_results, function(df){
+  do.call(rbind, lapply(df, 
+                        function(x) x[,1:11])) # combine column 1 to 11
+})) %>% 
+  mutate(OR = exp(b),
+         lOR = exp(b - 1.96*sd),
+         UOR = exp(b + 1.96*sd)) 
+
+mr_presso_results_combined %>% 
+  write.xlsx(here::here("GWAS_Results/MR_presso_results_combined.xlsx"), rowNames = T)
+
+# test the first element in mr_presso_results_combined
+
+mr_presso_results_test <- mr_presso_results[[1]][[2]]
+mr_presso_results_test
+```
+
+# Check the results
+```{r }
+x1 = mr_presso_results_combined[mr_presso_results_combined$exposure == "M52682",]
+x1
+
+x2 = mr_presso_results_combined[mr_presso_results_combined$exposure == "M35159",]
+x2
+```
+
+# PART3  -----------------------------------
+## Plot sensitivity analysis (MR-Egger AND Others)
+
+```{r}
+data_1e6_CLSA_MVP <- read.xlsx("GWAS_Results/CLSA_1e6/CLSA_to_MVP_mr_res_1e6_full.xlsx")
+data_1e6_CLSA_EHR <- read.xlsx("GWAS_Results/CLSA_1e6/CLSA_to_EHR_mr_res_1e6_full.xlsx")
+data_1e6_CLSA_BIO <- read.xlsx("GWAS_Results/CLSA_1e6/CLSA_to_Biopsy_mr_res_1e6_full.xlsx")
+data_1e6_UK_MVP <- read.xlsx("GWAS_Results/UK_1e6/UK_to_MVP_mr_res_1e6_full.xlsx")
+data_1e6_UK_EHR <- read.xlsx("GWAS_Results/UK_1e6/UK_to_EHR_mr_res_1e6_full.xlsx")
+data_1e6_UK_BIO <- read.xlsx("GWAS_Results/UK_1e6/UK_to_Biopsy_mr_res_1e6_full.xlsx")
+
+data_1e6_CLSA <- bind_rows(data_1e6_CLSA_BIO,
+                      data_1e6_CLSA_MVP,
+                      data_1e6_CLSA_EHR) |> 
+  mutate(Source = "CLSA") |> 
+  # change the exposure to lower cases
+  mutate(exposure = tolower(exposure))
+
+colnames(data_1e6_CLSA)
+
+data_1e6_UK <- bind_rows(data_1e6_UK_BIO,
+                      data_1e6_UK_MVP,
+                      data_1e6_UK_EHR) |>
+  mutate(Source = "UK") |> 
+  mutate(exposure = CHEMICAL_NAME) |> 
+  select(-CHEMICAL_NAME, -MB_ID) |> 
+  # change the exposure to lower cases 
+  mutate(exposure = tolower(exposure))
+
+colnames(data_1e6_UK)
+
+temp_1e6 <-  bind_rows(data_1e6_CLSA, data_1e6_UK) |> 
+  filter(exposure %in% c('1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)', 
+                         'gamma-glutamylglutamate',
+                         'n-acetyltyrosine',
+                         'cysteine-glutathione disulfide')) |>  
+  mutate(OR_CI = sprintf('%.2f (%.2f,%.2f)', or, or_lci95, or_uci95)) |> 
+  filter(method %in% c('Inverse variance weighted', 'Weighted median', 'Weighted mode', 
+                       'MR Egger'))
+
+temp_1e6$exposure <- factor(temp_1e6$exposure, 
+                            levels = c('n-acetyltyrosine','gamma-glutamylglutamate',
+                                       '1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)', 
+                                       'cysteine-glutathione disulfide'))
+
+# rename the outcome
+temp_1e6_2 <- temp_1e6 %>% 
+  dplyr::mutate(outcome = case_when(
+    outcome == "NAFLD_Biopsy" ~ "MASLD_Biopsy",
+    outcome == "NAFLD_MVP_cohort" ~ "MASLD_MVP_cohort",
+    outcome == "Medical_Record_NAFLD" ~ "MASLD_Medical_Record",
+    TRUE ~ outcome
+  ))
+
+temp_1e6_2$outcome <- factor(temp_1e6_2$outcome,
+                           levels = c("MASLD_Biopsy", 
+                                      "MASLD_MVP_cohort", 
+                                      "MASLD_Medical_Record"))
+
+temp_1e6_2$method <- factor(temp_1e6_2$method, 
+                            levels = c('Inverse variance weighted', 
+                                       'Weighted median', 
+                                       'MR Egger', 
+                                       'Weighted mode'))
+
+# order the dataframe 
+temp_1e6_2 <- with(temp_1e6_2, temp_1e6_2[order(exposure, outcome, method),])
+
+temp_1e6_l <- temp_1e6_2 %>% 
+  select(Source, exposure, outcome, method, nsnp, b, se, pval, Q, Q_pval, Egger_intercept, E_pval_i, or, or_lci95, or_uci95, OR_CI) %>% 
+  arrange(Source)
+
+# temp_1e6_w <- reshape(temp_1e6_l, idvar = c("exposure", "outcome"), timevar = 'method', direction = "wide")
+# temp_1e6_w <- with(temp_1e6_w, temp_1e6_w[order(exposure, outcome),]) 
+```
+
+# Plot the results
+
+```{r}
+# install.packages("devtools")
+devtools::install_github("NightingaleHealth/ggforestplot")
+library(ggforestplot)
+
+# temp_1e6_l$b <- ifelse(temp_1e6_l$or > 2, NA, temp_1e6_l$b)
+
+# Use the same theme
+theme_kd = theme(
+        text = element_text(size=6), axis.text = element_text(size=6),
+        axis.text.x = element_text(size = 6, face = "bold", colour = "black"),
+        axis.text.y = element_text(color = "black", angle = 0, hjust = 1),
+        axis.ticks = element_line(size = 0.5),
+        axis.title.y = element_blank(),
+        panel.background = element_blank(),
+        #panel.spacing.x = unit(1, "lines"),
+        #panel.spacing.y=unit(0,"lines"),
+        #panel.grid =  element_blank(),
+        panel.grid.major.x =  element_line(colour = "#999999", linetype = "solid"),
+        panel.grid.minor.x =  element_line(colour = "#CCCCCC", linetype = "solid"),
+        panel.grid.major.y =  element_blank(),
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5),
+        strip.background =element_rect(fill = "#A6093D"),
+        plot.margin = margin(10,10,0,0),
+        strip.text.x = element_text(size = 6, face = "bold", hjust = 0.5, colour = "white"),
+        strip.text.y = element_text(size = 6, face = "bold", hjust = 0.5, colour = "white"))
+
+# Draw a forestplot of odds ratios
+ 
+select_metablites <- ggforestplot::forestplot(
+  df = temp_1e6_l |> 
+    filter(exposure %in% c("1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)", "cysteine-glutathione disulfide")),
+  name = exposure,
+  estimate = b,
+  se = se,
+  pvalue = pval,
+  colour = method,
+  # shape = method, 
+  xlim = c(0.5, 10),
+  xlab = "Odds ratio for incident MASLD (95% CI)\nper 1−SD increment in genetically predicted metabolite concentration",
+  title = "Metabolites to MASLD Risk",
+  logodds = TRUE
+) +
+  facet_grid(
+    facets = Source ~ outcome,
+    scales = "free",
+    axes = "all", 
+    axis.labels = "all_x"
+  ) +
+  theme_kd +
+  theme(
+    legend.position = "bottom",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 8),
+    legend.key.size = unit(0.2, "cm"),
+    legend.box = "horizontal",
+    axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1)
+  ) +
+  guides(colour = guide_legend(
+    title = "MR Method",
+    override.aes = list(shape = 16, size = 3)))
+
+select_metablites
+ggsave(select_metablites, filename = "GWAS_Results/select_metablites_sensitivity_v3.pdf", height = 8, width = 12)
+```
+
+```{r}
+data_1e6_CLSA_MVP_fdr <- read.xlsx("GWAS_Results/CLSA_1e6/CLSA_to_MVP_mr_res_1e6_fdr.xlsx")
+data_1e6_CLSA_EHR_fdr <- read.xlsx("GWAS_Results/CLSA_1e6/CLSA_to_EHR_mr_res_1e6_fdr.xlsx")
+data_1e6_CLSA_BIO_fdr <- read.xlsx("GWAS_Results/CLSA_1e6/CLSA_to_Biopsy_mr_res_1e6_fdr.xlsx")
+
+# Metabo_list <- read.xlsx(xlsxFile = "Metabolite_list_Keyong_v2.xlsx", sheet = 2)
+# Metabo_list$MA_code <- paste0("M", Metabo_list$MB_ID)
+# 
+# merge(data_1e6_UK_BIO_fdr, Metabo_list,  by.x = "exposure", by.y = "MA_code", all.x = T) %>% 
+#   write.xlsx(here::here("GWAS_Results/UK_to_Biopsy_mr_res_1e6_fdr.xlsx"))
+# 
+# merge(data_1e6_UK_MVP_fdr, Metabo_list,  by.x = "exposure", by.y = "MA_code", all.x = T) %>% 
+#   write.xlsx(here::here("GWAS_Results/UK_to_MVP_mr_res_1e6_fdr.xlsx"))
+# 
+# merge(data_1e6_UK_EHR_fdr, Metabo_list,  by.x = "exposure", by.y = "MA_code", all.x = T) %>% 
+#   write.xlsx(here::here("GWAS_Results/UK_to_EHR_mr_res_1e6_fdr.xlsx"))
+
+data_1e6_UK_MVP_fdr <- read.xlsx("GWAS_Results/UK_1e6/UK_to_MVP_mr_res_1e6_fdr.xlsx")
+data_1e6_UK_EHR_fdr <- read.xlsx("GWAS_Results/UK_1e6/UK_to_EHR_mr_res_1e6_fdr.xlsx")
+data_1e6_UK_BIO_fdr <- read.xlsx("GWAS_Results/UK_1e6/UK_to_Biopsy_mr_res_1e6_fdr.xlsx")
+
+data_1e6_CLSA_fdr <- bind_rows(data_1e6_CLSA_MVP_fdr,
+                      data_1e6_CLSA_EHR_fdr,
+                      data_1e6_CLSA_BIO_fdr) |> 
+  mutate(Source = "CLSA") |> 
+  # change the exposure to lower cases
+  mutate(exposure = tolower(exposure)) |> 
+  mutate(across(c(pval,FDR,Q, Q_pval, or, or_lci95, or_uci95), as.numeric))
+
+data_1e6_UK_fdr <- bind_rows(data_1e6_UK_MVP_fdr,
+                      data_1e6_UK_EHR_fdr,
+                      data_1e6_UK_BIO_fdr) |>
+  mutate(Source = "UK") |> 
+  mutate(exposure = CHEMICAL_NAME) |> 
+  select(-CHEMICAL_NAME, -MB_ID) |> 
+  # change the exposure to lower cases 
+  mutate(exposure = tolower(exposure)) |> 
+  # change the column type to numeric 
+  mutate(across(c(pval,FDR,Q, Q_pval, or, or_lci95, or_uci95), as.numeric))
+
+Main_metabolites <- bind_rows(data_1e6_CLSA_fdr, data_1e6_UK_fdr) |> 
+  filter(exposure %in% c('1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)', 
+                         'gamma-glutamylglutamate',
+                         'n-acetyltyrosine',
+                         'cysteine-glutathione disulfide')) |> 
+  # arrange by columns
+  arrange(exposure, Source, outcome) |> 
+  # recode the outcome column
+  mutate(outcome = case_when(
+    outcome == "NAFLD_Biopsy" ~ "MASLD_Biopsy",
+    outcome == "NAFLD_MVP_cohort" ~ "MASLD_MVP_cohort",
+    outcome == "Medical_Record_NAFLD" ~ "MASLD_Medical_Record",
+    TRUE ~ outcome
+  )) |>
+  # Add the source to each outcome
+  mutate(outcome = paste0(outcome, " (", Source, ")")) 
+
+Main_metabolites |> 
+  write.xlsx(
+    file = "GWAS_Results/Main_metabolites_1e6.xlsx",
+  )
+
+# the main metabolites for 5e-8
+data_5e8_CLSA_MVP_fdr <- read.xlsx("GWAS_Results/CLSA_5e8/CLSA_to_MVP_mr_res_5e8_fdr.xlsx")
+data_5e8_CLSA_EHR_fdr <- read.xlsx("GWAS_Results/CLSA_5e8/CLSA_to_EHR_mr_res_5e8_fdr.xlsx")
+data_5e8_CLSA_BIO_fdr <- read.xlsx("GWAS_Results/CLSA_5e8/CLSA_to_Biopsy_mr_res_5e8_fdr.xlsx")
+
+# Metabo_list <- read.xlsx(xlsxFile = "Metabolite_list_Keyong_v2.xlsx", sheet = 2)
+# Metabo_list$MA_code <- paste0("M", Metabo_list$MB_ID)
+# 
+# merge(data_5e8_UK_BIO_fdr, Metabo_list,  by.x = "exposure", by.y = "MA_code", all.x = T) %>%
+#   write.xlsx(here::here("GWAS_Results/UK_to_Biopsy_mr_res_5e8_fdr.xlsx"))
+# 
+# merge(data_5e8_UK_MVP_fdr, Metabo_list,  by.x = "exposure", by.y = "MA_code", all.x = T) %>%
+#   write.xlsx(here::here("GWAS_Results/UK_to_MVP_mr_res_5e8_fdr.xlsx"))
+# 
+# merge(data_5e8_UK_EHR_fdr, Metabo_list,  by.x = "exposure", by.y = "MA_code", all.x = T) %>%
+#   write.xlsx(here::here("GWAS_Results/UK_to_EHR_mr_res_5e8_fdr.xlsx"))
+
+data_5e8_UK_MVP_fdr <- read.xlsx("GWAS_Results/UK_5e8/UK_to_MVP_mr_res_5e8_fdr.xlsx")
+data_5e8_UK_EHR_fdr <- read.xlsx("GWAS_Results/UK_5e8/UK_to_EHR_mr_res_5e8_fdr.xlsx")
+data_5e8_UK_BIO_fdr <- read.xlsx("GWAS_Results/UK_5e8/UK_to_Biopsy_mr_res_5e8_fdr.xlsx")
+
+data_5e8_CLSA_fdr <- bind_rows(data_5e8_CLSA_MVP_fdr,
+                      data_5e8_CLSA_EHR_fdr,
+                      data_5e8_CLSA_BIO_fdr) |> 
+  mutate(Source = "CLSA") |> 
+  # change the exposure to lower cases
+  mutate(exposure = tolower(exposure)) |> 
+  mutate(across(c(pval,FDR,Q, Q_pval, or, or_lci95, or_uci95), as.numeric))
+
+data_5e8_UK_fdr <- bind_rows(data_5e8_UK_MVP_fdr,
+                      data_5e8_UK_EHR_fdr,
+                      data_5e8_UK_BIO_fdr) |>
+  mutate(Source = "UK") |> 
+  mutate(exposure = CHEMICAL_NAME) |> 
+  select(-CHEMICAL_NAME, -MB_ID) |> 
+  # change the exposure to lower cases 
+  mutate(exposure = tolower(exposure)) |> 
+  # change the column type to numeric 
+  mutate(across(c(pval,FDR,Q, Q_pval, or, or_lci95, or_uci95), as.numeric))
+
+Main_metabolites_5e8 <- bind_rows(data_5e8_CLSA_fdr, data_5e8_UK_fdr) |> 
+  filter(exposure %in% c('1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)', 
+                         # 'gamma-glutamylglutamate',
+                         # 'n-acetyltyrosine',
+                         'cysteine-glutathione disulfide')) |> 
+  # arrange by columns
+  arrange(exposure, Source, outcome) |> 
+  # recode the outcome column
+  mutate(outcome = case_when(
+    outcome == "NAFLD_Biopsy" ~ "MASLD_Biopsy",
+    outcome == "NAFLD_MVP_cohort" ~ "MASLD_MVP_cohort",
+    outcome == "Medical_Record_NAFLD" ~ "MASLD_Medical_Record",
+    TRUE ~ outcome
+  )) |>
+  # Add the source to each outcome
+  mutate(outcome = paste0(outcome, " (", Source, ")")) 
+
+Main_metabolites_5e8
+
+Main_metabolites_5e8 |> 
+  write.xlsx(
+    file = "GWAS_Results/Main_metabolites_5e8.xlsx",
+  )
+```
+# PART4 -----------------------------------
+# Plot the results for main Metabolites from each separate cohort
+1. using the forestploter package
+- Key_Metabolites_1e6_5e8.xlsx, should be generated manually
+
+```{r}
+library(grid)
+library(forestploter)
+plot.f <- read.xlsx("Key_Metabolites_1e6_5e8.xlsx", colNames = T, sheet = 1)
+
+forest_keyong <- function(dat = plot.f, times){
+  
+   dat$Padj <- as.numeric(dat$Padj)      
+   dat$X1 <- ifelse(is.na(dat$N_SNP), 
+                      dat$X1,
+                      paste0("   ", dat$X1))
+
+   dat$X1 <- ifelse(is.na(dat$Padj), 
+                      dat$X1,
+                      paste0("   ", dat$X1))
+
+   # NA to blank or NA will be transformed to character
+   dat$N_SNP <- ifelse(is.na(dat$N_SNP ), "", dat$N_SNP)
+
+   dat$Padj <- ifelse(is.na(dat$Padj), "", 
+                      ifelse(!is.na(dat$Padj), sprintf("%.2f", dat$Padj),NA))
+
+   dat$` ` <- paste(rep(" ", 10), collapse = " ")
+
+   # Create confidence interval column to display
+   dat$`OR (95% CI)` <- ifelse(is.na(dat$OR), "",
+                             sprintf("%.2f (%.2f to %.2f)",
+                                     dat$OR, dat$lowOR, dat$upOR))
+   colnames(dat)
+
+    tm <- forest_theme(base_size = 10,
+                   refline_lwd = gpar(lwd = 1, lty = "dashed", col = "grey20"),
+                   ci_col = "#762a83",
+                   ci_fill = "black",
+                   ci_alpha = 0.8,
+                   ci_pch = 15,
+                   ci_lty = 1,
+                   ci_lwd = 1.5,
+                   ci_Theight = 0.2,
+                   # Change summary color for filling and borders
+                   summary_fill = "#4575b4",
+                   summary_col = "#4575b4",
+                   footnote_cex = 0.5)
+
+     colnames(dat)[1] <- "Name"
+
+        p <- forest(dat[,c(1:2, 6, 7:8)],
+            est = dat$OR,
+            lower = dat$lowOR, 
+            upper = dat$upOR,
+            # sizes = dt$se,
+            ci_column = 4,
+            ref_line = 1,
+            arrow_lab = c("Decreased risk", "Increased risk"),
+            xlim = c(0.1, 1.5),
+            ticks_at = c(0.5, 1, 1.5),
+            is_summary = rep(c(rep(FALSE, 7), rep(TRUE, 1)), times = times),
+            footnote_gp  = "Biospy: (Anstee QM et al, 2020)\n cALT: (Vujkovic M et al, 2022)\nEHR: Electronic health record-based (Ghodsian N et al, 2021)",
+            theme = tm)
+       return(p)
+}
+
+p_test <- forest_keyong(dat = plot.f, times = 4)
+# Change font face
+g <- edit_plot(p_test, row = c(1, 9, 17, 25), 
+               gp = gpar(fontface = "bold"))
+
+# Get width and height
+p_wh <- get_wh(plot = g, unit = "in")
+
+# save as a pdf version
+png('GWAS_Results/Key_metabolites_1e6.png', res = 300, width = p_wh[1] + 1, height = p_wh[2], units = "in")
+g
+dev.off()
+
+g
+```
+
+## 5e-8
+
+```{r}
+plot.f2 <- read.xlsx("Key_Metabolites_1e6_5e8.xlsx", colNames = T, sheet = 2)
+p_test2 <- forest_keyong(dat = plot.f2, times = 2)
+
+# Change font face
+g2 <- edit_plot(p_test2, row = c(1, 9), 
+               gp = gpar(fontface = "bold"))
+
+# Get width and height
+p_wh <- get_wh(plot = g, unit = "in")
+png('./GWAS_Results/Key_metabolites_5e8.png', res = 300, width = p_wh[1] + 1, height = p_wh[2], units = "in")
+g2
+dev.off()
+g2
+```
+

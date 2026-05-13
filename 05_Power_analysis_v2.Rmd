@@ -1,0 +1,167 @@
+---
+title: "05_Power_analysis"
+author: "Keyong"
+date: '2024-08-23'
+output: html_document
+---
+
+## Online tool
+This part are from the paper of power calculation [Int J Epidemiol. 2013;42(5):1497-1501. doi:10.1093/ije/dyt179]. There is also a website for single calculation [https://shiny.cnsgenomics.com/mRnd/].
+https://github.com/kn3in/mRnd
+
+```{r}
+library(dplyr)
+library(ggpubr)
+library(ggplot2)
+library(ggembl)
+
+# function helper
+compute_mr_power_binary <- function(N, K, R2xz, OR, alpha = 0.05){
+  threschi <- qchisq(1 - alpha, 1)
+  b_MR <- K * (OR/(1 + K * (OR - 1)) - 1)
+  v_MR <- (K * (1-K) - b_MR^2) / (N*R2xz)
+  NCP <- b_MR^2 / v_MR
+  1 - pchisq(threschi, 1, NCP)
+}
+
+# compute R-squared for each metabolite from a list of harmonized data frame
+compute_r2 <- function(harmonized_list) {
+  bind_rows(lapply(harmonized_list, function(df){
+    df %>% 
+      dplyr::mutate(R2 = 2 * eaf.exposure * (1 - eaf.exposure) * beta.exposure^2) %>% 
+      dplyr::summarise(metabolite = exposure[1],
+                       full_r2 = sum(R2))
+  }))
+}
+
+# run the full power grid for one cohort and return a tidy data frame
+run_power_grid <- function(r2_df, metabolite_names, or_values, outcome_labels, outcome_n, outcome_k){
+  
+  r2_selected <- r2_df %>% 
+    dplyr::filter(metabolite %in% metabolite_names)
+  
+  expand.grid(
+    OR = or_values,
+    dataset_idx = seq_along(outcome_labels),
+    exposure_idx = seq_len(nrow(r2_selected)),
+    stringsAsFactors = FALSE
+  ) %>% 
+    dplyr::mutate(
+      dataset = factor(outcome_labels[dataset_idx], levels = outcome_labels),
+      N = outcome_n[dataset_idx],
+      K = outcome_k[dataset_idx],
+      Exposure = as.factor(r2_selected$metabolite[exposure_idx]),
+      R2 = r2_selected$full_r2[exposure_idx],
+      power = compute_mr_power_binary(N, K, R2, OR)
+    ) %>% 
+    dplyr::select(OR, dataset, N, K, Exposure, R2, power)
+}
+
+# shared power curve plot
+plot_power_curves <- function(data, title){
+  ggplot(data, aes(x = OR, y = power, color = dataset)) +
+    geom_line(linewidth = 0.5) +
+    facet_wrap(~ Exposure) +
+    scale_color_brewer(palette = "Set1") +
+    scale_y_continuous(breaks = seq(0, 1, 0.2)) +
+    geom_hline(yintercept = 0.8, linetype = "dashed", color = "grey") +
+    theme_publication() +
+    labs(x = "Odds ratio", y = "Power", title = title) +
+    theme(
+      strip.text = element_text(size = 8, face = "bold"),
+      text = element_text(size = 10),
+      axis.title = element_text(size = 10, face = "bold"),
+      axis.title.y = element_text(margin = margin(0, 20, 0, 0)),
+      axis.title.x = element_text(margin = margin(20, 0, 0, 0)),
+      panel.spacing = unit(1.5, "lines"),
+      strip.background = element_blank(),
+      legend.position = "bottom"
+    )
+}
+
+```
+
+# 1. Assign parameters
+
+```{r}
+df_sum <- readRDS(file = here::here("output", "mr_related_EPIC_CLSA_v2.rds"))
+
+outcome_info <- tibble(
+  dataset = c("MASLD_biopsy", "MASLD_cALT", "MASLD_EHR", "MASLD_deCODE", "MASLD_Intermountain"),
+  n_cases = c(1483, 68725, 8434, 785, 2134),
+  n_controls = c(17781, 95472, 770180, 48923, 34433)
+ ) %>% 
+  dplyr::mutate(N = n_cases + n_controls,
+                K = n_cases / N)
+
+OR <- seq(1, 2, by = 0.01)
+
+# metabolites of interest
+metabolites_of_interest <- c(
+  "1-(1-enyl-palmitoyl)-2-linoleoyl-GPC (p-16:0/18:2)",
+  "Cysteine-glutathione disulfide"
+)
+
+# ID-to-Name mapping
+EPIC_metabolite_map <- c(
+  "M52682" = "1-(1-enyl-palmitoyl)-2-linoleoyl-GPC (p-16:0/18:2)",
+  "M35159" = "Cysteine-glutathione disulfide"
+)
+
+# 
+
+# EPIC power analysis
+r2_EPIC <- compute_r2()
+
+results_EPI <- run_power_grid(
+  r2_df = r2_EPIC,
+  metabolite_names = metabolites_of_interest,
+  or_values = OR,
+  outcome_labels = outcome_info$dataset,
+  outcome_n = outcome_info$N,
+  outcome_k = outcome_info$K
+)
+
+p_power1 <- plot_power_curves(results_EPI, "EPIC Metabolite across five MASLD GWAS")
+
+```
+
+# 2. plot the power for EPIC Metabolites data
+
+```{r}
+
+```
+
+# 3. The same calculation for the UK data
+
+```{r}
+R2_df_UK = data.frame()
+
+for(i in 1:length(UK_Biopsy_Harmonized_1e6.2)) {
+  # i = 1
+  temp = UK_Biopsy_Harmonized_1e6.2[[i]] 
+  temp = temp %>% 
+    mutate(R2 = 2*eaf.exposure*(1-eaf.exposure)*beta.exposure^2) %>% 
+    summarize(metabolites = exposure[1],
+      full_r2 = sum(R2))
+  R2_df_UK = rbind(R2_df_UK, temp)
+}
+
+R2_df_UK$metabolites[R2_df_UK$metabolites == 'M52682'] <- '1-(1-enyl-palmitoyl)-2-linoleoyl-GPC (p-16:0/18:2)'
+R2_df_UK$metabolites[R2_df_UK$metabolites == 'M35159'] <- 'Cysteine-glutathione disulfide'
+
+```
+
+# 4. Combine the plots
+
+```{r}
+library(ggpubr)
+figure <- ggpubr::ggarrange(p_power1, p_power2,
+                    labels = c("A", "B"),
+                    ncol = 1, nrow = 2)
+# save figure to pdf version
+ggsave(filename = 'GWAS_Results/Combined_power.pdf', plot = figure, width = 8, height = 8, units = "in", 
+       dpi = 300)
+
+```
+
