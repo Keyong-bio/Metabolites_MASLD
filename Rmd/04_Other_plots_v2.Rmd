@@ -28,7 +28,7 @@ pacman::p_load(data.table, ieugwasr, openxlsx, dplyr,
        stringr,
        tidyr, gwasrapidd)
 
-source('Functions.R')
+source(here::here("Rmd", "Functions.R"))
 ```
 
 # Load the new data 
