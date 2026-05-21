@@ -1,0 +1,729 @@
+---
+title: "Meta_analysis"
+author: "Keyong Deng"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+# Perform meta-analysis across five MASLD outcome GWAS
+
+```{r setup, include=FALSE}
+# set the root directory
+# knitr::opts_knit$set(root.dir = here::here()) 
+```
+
+# Packages
+
+```{r, warning=FALSE, message=FALSE}
+
+library(meta)
+library(tibble)
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(here)
+library(ggplot2)
+library(patchwork)
+library(ggrepel)
+
+source(here::here("Rmd", "Meta_func.r"))
+
+```
+
+# EPIC analysis
+
+```{r}
+EPIC <- openxlsx::read.xlsx(xlsxFile = here::here("output", "tables", "EPIC_all_v2.xlsx"))
+unique(EPIC$exposure_rename) %>% length()
+
+EPIC_main <- openxlsx::read.xlsx(xlsxFile = here::here("output", "tables", "EPIC_main_v2.xlsx"))
+EPIC_main$method[EPIC_main$method == "Inverse variance weighted (fixed effects)"] <- "Inverse variance weighted"
+
+CLSA <- openxlsx::read.xlsx(xlsxFile = here("output", "tables", "CLSA_select_all_v2.xlsx")) 
+CLSA_main <- openxlsx::read.xlsx(xlsxFile = here("output", "tables", "CLSA_main_v2.xlsx"))
+CLSA_main$method[CLSA_main$method == "Inverse variance weighted (fixed effects)"] <- "Inverse variance weighted"
+
+```
+
+# Meta-analysis for metabolites both in EPIC and CLSA
+
+```{r warning=FALSE, message=FALSE}
+intersect_var <- intersect(unique(EPIC$exposure_rename), unique(CLSA$exposure)) # 32 metabolites
+
+# tolower(Metabolites_saved) %in% intersect_var
+Metabolites_saved <- readRDS("Metabolites_saved.rds") 
+intersect_var <- intersect_var[intersect_var %in% tolower(Metabolites_saved)] # 13 metabolites
+
+#### EPIC
+EPIC_select <- EPIC %>% 
+  dplyr::filter(exposure_rename %in% intersect_var) %>% 
+  dplyr::select(exposure_rename, outcome, method, nsnp, b, se) %>%
+  dplyr::rename(exposure = exposure_rename) %>% 
+  dplyr::mutate(outcome = case_when(
+    outcome == "NAFLD_Biopsy" ~ "MASLD_Biopsy",
+    outcome == "NAFLD_MVP_cohort" ~ "MASLD_MVP", 
+    outcome == "EHR_MASLD" ~ "MASLD_EHR",
+    TRUE ~ outcome
+  ),
+  method = recode(method, "Inverse variance weighted (fixed effects)" = "Inverse variance weighted")
+) %>% 
+  dplyr::filter(method %in% c("Inverse variance weighted", "Wald ratio"))
+
+exposures <- unique(EPIC_select$exposure)
+
+results_EPIC_select_ivw <- exposures %>% 
+  map(\(exp) meta_fun(data = EPIC_select,
+                      method_varname = c("Inverse variance weighted", "Wald ratio"),
+                      exp_varname = exp,
+                      outcomes = c("deCODE", "interM", "MASLD_Biopsy", "MASLD_MVP", "MASLD_EHR")))
+
+results_EPIC_ivw_all <- results_EPIC_select_ivw %>% list_rbind()
+
+results_EPIC_ivw_all <- results_EPIC_ivw_all %>% 
+  mutate(
+    p_random_bonf = p.adjust(p = pval.random, method = "bonferroni"),
+    p_fixed_bonf = p.adjust(p = pval.fixed, method = "bonferroni"),
+    sig_fixed_bonf = p_fixed_bonf < 0.05
+  ) 
+
+results_EPIC_ivw_all_sig <- results_EPIC_ivw_all %>% 
+  dplyr::filter(p_fixed_bonf < 0.05)
+
+### EPIC plot
+results_EPIC_plot <- results_EPIC_ivw_all %>% 
+  dplyr::select(exposure, OR.fixed, OR_lower.fixed, OR_upper.fixed, p_fixed_bonf) %>% 
+  dplyr::mutate(
+    bonf_size = case_when(p_fixed_bonf >= 0.05 ~ FALSE,
+                         p_fixed_bonf < 0.05 ~ TRUE),
+    bonf_color = case_when(
+      p_fixed_bonf >= 0.05 ~ "NS",
+      p_fixed_bonf < 0.05 & OR.fixed > 1 ~ "+",
+      p_fixed_bonf < 0.05 & OR.fixed < 1 ~ "-"
+    ),
+    bonf_color = factor(bonf_color, levels = c("-", "NS", "+"))) %>% 
+  group_by(bonf_color) %>% 
+  mutate(rank = rank(p_fixed_bonf),
+         bonf_label = case_when(
+           bonf_color == "+" & rank <= 5 ~ exposure,
+           bonf_color == "-" & rank <= 5 ~ exposure,
+           TRUE ~ NA_character_
+         )) %>% 
+  ungroup() %>% 
+  dplyr::select(-rank)
+
+fig_EPIC <- results_EPIC_plot %>% 
+  ggplot(aes(
+    x = OR.fixed,
+    y = -log10(p_fixed_bonf),
+    label = bonf_label
+  )) + 
+  geom_point(
+    aes(fill = bonf_color),
+    size = 3, pch = 21, color = "white"
+  ) +
+  labs(x = "OR", y = "-Log10 P-value", title = "Validation I: EPIC metabolites GWAS and MASLD GWAS") +
+  scale_fill_manual(values = c("#0b5394", "grey", "tomato")) +
+  scale_x_continuous(limits = c(0, 2)) +
+  scale_y_continuous(limits = c(0, 8)) +
+  ggrepel::geom_text_repel(
+    box.padding = 0.2,
+    max.overlaps = 12,
+    size = 3,
+    segment.size = 0.3,
+    arrow = arrow(length = unit(0.01, "npc"), type = "closed"),
+    min.segment.length = 0, # always draw the segment
+    color = "black"
+  ) +
+  theme_bw() +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      size = 10,
+      colour = "black",
+      face = "bold"
+    ),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.title = element_text(size = 10, colour = "black", face = "bold"),
+    axis.title.x = element_text(
+      size = 10, color = "black", margin = margin(t = 15, r = 0, b = 0, l = 0)
+    ),
+    axis.title.y = element_text(
+      size = 10, color = "black", margin = margin(t = 0, r = 15, b = 0, l = 0)
+    ),
+    axis.text.x  = element_text(size = 10),                                                                                        
+    axis.text.y  = element_text(size = 10),       
+    legend.text = element_text(size = 10, colour = "black"),
+    legend.position = "bottom",
+    legend.title = element_blank()
+  ) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "red", linewidth = 0.5, alpha = 1) +
+  # add annotations
+  annotate("segment", x = 0.8, xend = 0.3, y = 0, yend = 0, arrow = arrow(length = unit(0.15, "cm"), type = "closed"),
+           color = "grey30", linewidth = 0.4) +
+  annotate("text", x = 0.6, y = 0.3, label = "decreased odds of MASLD", size = 2.5, color = "grey30") +
+  # add another
+  annotate("segment", x = 1.2, xend = 1.7, y = 0, yend = 0, arrow = arrow(length = unit(0.15, "cm"), type = "closed"),
+           color = "grey30", linewidth = 0.4) +
+  annotate("text", x = 1.4, y = 0.3, label = "increased odds of MASLD", size = 2.5, color = "grey30")
+
+fig_EPIC
+
+# fig_CLSA
+CLSA_select <- CLSA %>% 
+  dplyr::filter(exposure %in% intersect_var) %>% 
+  dplyr::select(exposure, outcome, method, nsnp, b, se) %>%
+  dplyr::mutate(outcome = case_when(
+    outcome == "NAFLD_Biopsy" ~ "MASLD_Biopsy",
+    outcome == "NAFLD_MVP_cohort" ~ "MASLD_MVP", 
+    outcome == "EHR_MASLD" ~ "MASLD_EHR",
+    TRUE ~ outcome
+  ),
+  method = recode(method, "Inverse variance weighted (fixed effects)" = "Inverse variance weighted")
+) %>% 
+  dplyr::filter(method %in% c("Inverse variance weighted", "Wald ratio"))
+
+exposures <- unique(CLSA_select$exposure)
+results_clsa_select_ivw <- exposures %>% 
+  map(\(exp) meta_fun(data = CLSA_select,
+                      method_varname = c("Inverse variance weighted", "Wald ratio"),
+                      exp_varname = exp,
+                      outcomes = c("deCODE", "interM", "MASLD_Biopsy", "MASLD_MVP", "MASLD_EHR")))
+
+results_clsa_ivw_all <- results_clsa_select_ivw %>% list_rbind()
+
+results_clsa_ivw_all <- results_clsa_ivw_all %>% 
+  mutate(
+    p_random_bonf = p.adjust(p = pval.random, method = "bonferroni"),
+    p_fixed_bonf = p.adjust(p = pval.fixed, method = "bonferroni"),
+    sig_fixed_bonf = p_fixed_bonf < 0.05
+  ) 
+
+results_clsa_ivw_all_sig <- results_clsa_ivw_all %>% 
+  dplyr::filter(p_fixed_bonf < 0.05)
+
+# plot the volcano plot for CLSA meta-analysis
+
+results_clsa_plot <- results_clsa_ivw_all %>% 
+  dplyr::select(exposure, OR.fixed, OR_lower.fixed, OR_upper.fixed, p_fixed_bonf) %>% 
+  dplyr::mutate(
+    bonf_size = case_when(p_fixed_bonf >= 0.05 ~ FALSE,
+                         p_fixed_bonf < 0.05 ~ TRUE),
+    bonf_color = case_when(
+      p_fixed_bonf >= 0.05 ~ "NS",
+      p_fixed_bonf < 0.05 & OR.fixed > 1 ~ "+",
+      p_fixed_bonf < 0.05 & OR.fixed < 1 ~ "-"
+    ),
+    bonf_color = factor(bonf_color, levels = c("-", "NS", "+"))) %>% 
+  group_by(bonf_color) %>% 
+  mutate(rank = rank(p_fixed_bonf),
+         bonf_label = case_when(
+           bonf_color == "+" & rank <= 5 ~ exposure,
+           bonf_color == "-" & rank <= 5 ~ exposure,
+           TRUE ~ NA_character_
+         )) %>% 
+  ungroup() %>% 
+  dplyr::select(-rank)
+
+fig_clsa <- results_clsa_plot %>% 
+  ggplot(aes(
+    x = OR.fixed,
+    y = -log10(p_fixed_bonf),
+    label = bonf_label
+  )) + 
+  geom_point(
+    aes(fill = bonf_color),
+    size = 3, pch = 21, color = "white"
+  ) +
+  labs(x = "OR", y = "-Log10 P-value", title = "Validation II: CLSA metabolites GWAS and MASLD GWAS") +
+  scale_fill_manual(values = c("#0b5394", "grey", "tomato")) +
+  scale_x_continuous(limits = c(0, 2)) +
+  scale_y_continuous(limits = c(0, 8)) +
+  ggrepel::geom_text_repel(
+    box.padding = 0.2,
+    max.overlaps = 12,
+    size = 3,
+    segment.size = 0.3,
+    arrow = arrow(length = unit(0.01, "npc"), type = "closed"),
+    min.segment.length = 0, # always draw the segment
+    color = "black"
+  ) +
+  theme_bw() +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      size = 10,
+      colour = "black",
+      face = "bold"
+    ),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.title = element_text(size = 10, colour = "black", face = "bold"),
+    axis.title.x = element_text(
+      size = 10, color = "black", margin = margin(t = 15, r = 0, b = 0, l = 0)
+    ),
+    axis.title.y = element_text(
+      size = 10, color = "black", margin = margin(t = 0, r = 15, b = 0, l = 0)
+    ),
+    axis.text.x  = element_text(size = 10),                                                                                        
+    axis.text.y  = element_text(size = 10),       
+    legend.text = element_text(size = 10, colour = "black"),
+    legend.position = "bottom",
+    legend.title = element_blank()
+  ) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "red", linewidth = 0.5, alpha = 1) +
+  # add annotations
+  annotate("segment", x = 0.8, xend = 0.3, y = 0, yend = 0, arrow = arrow(length = unit(0.15, "cm"), type = "closed"),
+           color = "grey30", linewidth = 0.4) +
+  annotate("text", x = 0.6, y = 0.3, label = "decreased odds of MASLD", size = 2.5, color = "grey30") +
+  # add another
+  annotate("segment", x = 1.2, xend = 1.7, y = 0, yend = 0, arrow = arrow(length = unit(0.15, "cm"), type = "closed"),
+           color = "grey30", linewidth = 0.4) +
+  annotate("text", x = 1.4, y = 0.3, label = "increased odds of MASLD", size = 2.5, color = "grey30")
+
+fig_clsa
+
+```
+
+## Combined results
+
+```{r warning=FALSE, message=FALSE}
+
+intersect(results_EPIC_ivw_all_sig$exposure, results_clsa_ivw_all_sig$exposure)
+
+combined <- inner_join(
+  results_clsa_ivw_all %>% dplyr::select(exposure, nsnp_by_outcome, OR.fixed, OR_lower.fixed, OR_upper.fixed, p_fixed_bonf),
+  results_EPIC_ivw_all %>% dplyr::select(exposure, nsnp_by_outcome, OR.fixed, OR_lower.fixed, OR_upper.fixed, p_fixed_bonf),
+  by = "exposure",
+  suffix = c("_CLSA", "_EPIC")
+)
+
+combined <- combined %>% 
+  dplyr::mutate(
+    sig_CLSA = p_fixed_bonf_CLSA < 0.05,
+    sig_EPIC = p_fixed_bonf_EPIC < 0.05,
+    sig_group = case_when(
+      sig_CLSA & sig_EPIC ~ "Both",
+      sig_CLSA & !sig_EPIC ~ "CLSA only",
+      !sig_CLSA & sig_EPIC ~ "EPIC only",
+      TRUE ~ "NS"
+    ),
+    sig_group = factor(sig_group,
+                       levels = c("Both", "EPIC only", "CLSA only", "NS"))
+  )
+
+sig_colors <- c(
+  "Both" = "#CC3311",
+  "EPIC only" = "#0072B2", 
+  "CLSA only" = "#E69F00",
+  "NS" = "#999999"
+)
+
+make_scatter <- function(data, x_col, y_col, x_lab, y_lab) {
+  ggplot(data, aes(x = .data[[x_col]], y = .data[[y_col]])) +
+    geom_vline(xintercept = 1, linetype = "dashed", alpha = 0.5) +
+    geom_hline(yintercept = 1, linetype = "dashed", alpha = 0.5) +
+    geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "grey50", alpha = 0.5) + 
+    geom_point(data = data %>% dplyr::filter(sig_group == "NS"),
+               color = "#BBBBBB", 
+               size = 2.5) +
+    geom_point(data = data %>% dplyr::filter(sig_group != "NS"),
+               aes(color = sig_group), size = 2.5, alpha = 0.9) +
+    # add the text and arrow segment
+    ggrepel::geom_text_repel(
+      data = data %>% dplyr::filter(sig_group == "Both"), 
+      aes(label = exposure), size = 3, max.overlaps = 20,
+      segment.size = 0.3,
+      arrow = arrow(length = unit(0.01, "npc"), type = "closed"),
+      min.segment.length = 0, # always draw the segment
+      color = "black"
+    ) +
+    scale_color_manual(values = sig_colors, 
+                       name = "Significant in") +
+    labs(x = x_lab, y = y_lab) +
+    theme_bw() +
+    theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      size = 10,
+      colour = "black"
+    ),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.title = element_text(size = 12, colour = "black", face = "bold"),
+    axis.title.x = element_text(
+      size = 10, color = "black", margin = margin(t = 15, r = 0, b = 0, l = 0), face = "bold"
+    ),
+    axis.title.y = element_text(
+      size = 10, color = "black", margin = margin(t = 0, r = 15, b = 0, l = 0), face = "bold"
+    ),
+    axis.text.x  = element_text(size = 10),                                                                                        
+    axis.text.y  = element_text(size = 10),       
+    legend.text = element_text(size = 10, colour = "black"),
+    legend.position = "bottom",
+    legend.box.margin = margin(t = -15, r = 0, b = 0, l = 0)
+  )
+}
+
+p1 <- make_scatter(combined, 
+                   "OR.fixed_CLSA", 
+                   "OR.fixed_EPIC", base::expression(bold(bolditalic(OR) ~ "(CLSA)")), base::expression(bold(bolditalic(OR) ~ "(EPIC)")))
+
+p1
+
+# ggsave(here::here("output", "figures", "CLSA_EPIC_Meta_Analysis_v2.jpeg"), p1, width = 8, height = 6, units = "in", dpi = 300)
+```
+
+## Combine to the one figure
+
+```{r}
+# combine the two figures and share the same legend
+
+fig_combined <- (fig_EPIC + fig_clsa) +
+  plot_layout(ncol = 2, guides = "collect") +
+  plot_annotation(tag_levels = "A") &
+  theme(plot.tag = element_text(face = "bold"),
+        legend.position = "bottom",
+        legend.box.margin = margin(t = -20, r = 0, b = 0, l = 0))
+
+# fig_combined 
+fig_final <- (fig_combined | (p1 + labs(tag = "B"))) +
+    plot_layout(ncol = 2, widths = c(2, 1)) & 
+    theme(plot.tag = element_text(face = "bold"))
+
+fig_final
+
+ggsave(here::here("output", "figures", "CLSA_EPIC_Meta_Analysis_All_v3.jpeg"), fig_final, 
+       width = 14, height = 6, units = "in", dpi = 300)
+
+ggsave(here::here("output", "figures", "CLSA_EPIC_Meta_Analysis_All_v3.pdf"), fig_final,
+       # cairo_pdf support better
+       width = 14, height = 6, units = "in", device = cairo_pdf)
+```
+
+##  plot the meta-analysis results together with separate cohort
+
+```{r warning=FALSE, message=FALSE}
+df <- readRDS(file = here("output", "mr_related_EPIC_CLSA_v2.rds"))
+
+# variance explained by SNPs
+exposure_labels <- c(
+  M35159 = "cysteine-glutathione disulfide",
+  M52682 = "1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)")
+
+df_EPIC <- bind_rows(lapply(names(exposure_labels), function(id) {
+  do.call(rbind, df$harmonized_EPIC[[id]]) %>%  
+    mutate(R2 = 2 * beta.exposure^2 * eaf.exposure * (1 - eaf.exposure) * 100) %>% 
+    group_by(outcome) %>%
+    summarise(N = n(),
+              Sum_R = sum(R2)) %>% 
+    mutate(exposure = exposure_labels[id])
+  }))
+
+
+EPIC_plot1 <- EPIC %>% dplyr::filter(exposure_rename %in% c("1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)",
+                                                            "cysteine-glutathione disulfide")) %>% 
+  dplyr::filter(method %in% c("Inverse variance weighted (fixed effects)", "Wald ratio")) %>% 
+  dplyr::select(-exposure) %>% 
+  dplyr::select(exposure_rename, outcome, nsnp, or, or_lci95, or_uci95) %>% 
+  dplyr::rename(exposure = exposure_rename) %>% 
+  full_join(df_EPIC, by = c("exposure", "outcome")) %>% 
+  bind_rows(results_EPIC_ivw_all %>% dplyr::filter(exposure %in% c("cysteine-glutathione disulfide",
+                                                       "1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)")) %>% 
+          dplyr::mutate(outcome = "Meta-analysis") %>% 
+          dplyr::select(exposure, outcome, OR.fixed, OR_lower.fixed, OR_upper.fixed, tau2, I2, Q, Q_pval) %>% 
+          dplyr::rename(or = OR.fixed, 
+                        or_lci95 = OR_lower.fixed, 
+                        or_uci95 = OR_upper.fixed)
+          ) %>% 
+  dplyr::select(-N) %>% 
+  dplyr::mutate(group = "EPIC-Norfolk & INTERVAL", .before = exposure)
+
+df_CLSA <- do.call(rbind, unlist(df$harmonized_CLSA, recursive = FALSE)) %>% 
+  dplyr::mutate(exposure = gsub("_5e-08", "", exposure)) %>% 
+  dplyr::mutate(exposure = tolower(exposure)) %>% 
+  dplyr::mutate(R2 = 2 * beta.exposure^2 * eaf.exposure * (1 - eaf.exposure) * 100) %>% 
+  dplyr::filter(exposure %in% c("1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)",
+                                "cysteine-glutathione disulfide")) %>% 
+  group_by(exposure, outcome) %>%
+  dplyr::summarise(N = n(),
+            Sum_R = sum(R2))
+
+CLSA_plot1 <- CLSA %>% dplyr::filter(exposure %in% c("1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)", 
+                                              "cysteine-glutathione disulfide")) %>% 
+  dplyr::filter(method %in% c("Inverse variance weighted (fixed effects)", "Wald ratio")) %>% 
+  dplyr::select(exposure, outcome, nsnp, or, or_lci95, or_uci95) %>% 
+  full_join(df_CLSA, by = c("exposure", "outcome")) %>% 
+  bind_rows(results_clsa_ivw_all %>% dplyr::filter(exposure %in% c("cysteine-glutathione disulfide",
+                                                       "1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)")) %>% 
+          dplyr::mutate(outcome = "Meta-analysis") %>% 
+          dplyr::select(exposure, outcome, OR.fixed, OR_lower.fixed, OR_upper.fixed, tau2, I2, Q, Q_pval) %>% 
+          dplyr::rename(or = OR.fixed, 
+                        or_lci95 = OR_lower.fixed, 
+                        or_uci95 = OR_upper.fixed)
+          ) %>% 
+  dplyr::select(-N) %>% 
+  dplyr::mutate(group = "CLSA", .before = exposure)
+
+# Combine the two plot dataframe
+combine_plot <- rbind(EPIC_plot1, CLSA_plot1) # %>% 
+  # dplyr::mutate(across(c(or, or_lci95, or_uci95, Sum_R, tau2, I2, Q, Q_pval), ~ round(.x, 2))) 
+
+combine_plot$group <- factor(combine_plot$group, levels = c("EPIC-Norfolk & INTERVAL", "CLSA"))
+combine_plot <- combine_plot %>% 
+  dplyr::mutate(outcome = case_when(
+    outcome == "interM" ~ "Intermountain_MASLD",
+    outcome == "NAFLD_Biopsy" ~ "Biopsy_MASLD",
+    outcome == "NAFLD_MVP_cohort" ~ "MVP_MASLD",
+    outcome == "deCODE" ~ "deCODE_MASLD",
+    outcome == "EHR_MASLD" ~ "EHR_MASLD",
+    TRUE ~ outcome
+  ))
+
+openxlsx::write.xlsx(combine_plot, file = here("output", "tables", "Meta-analysis-v2.xlsx"))
+```
+
+## plot the forest plot
+
+```{r}
+combine_plot_epic <- combine_plot %>% 
+  dplyr::filter(group == "EPIC-Norfolk & INTERVAL")
+
+forest_plot_mr <- function(data,
+                           x_breaks = c(0.25, 0.5, 1, 2, 4),
+                           x_trans = "log2",
+                           ref_line = 1,
+                           point_shape = 18,
+                           point_size = 2,
+                           point_color = "black",
+                           text_size = 2.5,
+                           header_size = 3,
+                           xlab = "Odds Ratio (95% CI)",
+                           title = NULL,
+                           col_headers = NULL) {
+
+  default_headers <- c(
+    group   = "Study",
+    outcome = "Outcome",
+    nsnp    = "N_snp",
+    Sum_R   = "R\u00b2",
+    or      = "OR (95% CI)",
+    I2      = "I\u00b2",
+    Q       = "Q",
+    Q_pval  = "Q_pval"
+  )
+  
+  if (!is.null(col_headers)) {
+    default_headers[names(col_headers)] <- col_headers
+  }
+  
+  # Prepare text columns 
+  data <- data %>%
+    mutate(
+      or_text     = paste0(round(or, 2), " (", round(or_lci95, 2), ", ", round(or_uci95, 2), ")"),
+      nsnp_text   = ifelse(is.na(nsnp), "", as.character(nsnp)),
+      Sum_R_text  = ifelse(is.na(Sum_R), "", as.character(round(Sum_R, 2))),
+      I2_text     = ifelse(is.na(I2), "", as.character(round(I2, 2))),
+      Q_text      = ifelse(is.na(Q), "", as.character(round(Q, 2))),
+      Q_pval_text = ifelse(is.na(Q_pval), "", as.character(round(Q_pval, 2)))
+    )
+
+  # Factor exposure for faceting 
+  if (!is.factor(data$exposure)) {
+    data$exposure <- factor(data$exposure, levels = unique(data$exposure))
+  }
+
+  # Compute y positions within each exposure (grouped by `group`)
+  data_split <- split(data, data$exposure)
+  
+  header_list <- list()
+  results <- lapply(data_split, function(df) {
+    group_levels <- unique(df$group)
+    current_y <- 0
+    h_rows <- data.frame(
+      exposure    = character(),
+      group_label = character(),
+      y           = numeric(),
+      stringsAsFactors = FALSE
+    )
+
+    for (g in rev(seq_along(group_levels))) {
+      grp <- group_levels[g]
+      idx <- which(df$group == grp)
+      
+      # Data rows (bottom to top within group)
+      for (j in rev(seq_along(idx))) {
+        current_y <- current_y + 1
+        df$y[idx[j]] <- current_y
+      }
+      
+      # Group header row
+      current_y <- current_y + 1
+      h_rows <- rbind(h_rows, data.frame(
+        exposure    = as.character(df$exposure[1]),
+        group_label = grp,
+        y           = current_y,
+        stringsAsFactors = FALSE
+      ))
+      
+      # Gap between groups
+      current_y <- current_y + 0.5
+    }
+    
+    df$y_max <- current_y
+    
+    list(data = df, headers = h_rows)
+    # header_list[[as.character(df$exposure[1])]] <<- h_rows
+    # df
+  })
+  
+  data <-  bind_rows(lapply(results, `[[`, "data"))
+  header_df <- bind_rows(lapply(results, `[[`, "headers"))
+  header_df$exposure <- factor(header_df$exposure, 
+                               levels = levels(data$exposure))
+
+  # Axis limits 
+  y_max <- max(data$y_max) + 2
+  y_min <- 0.3
+  header_label_y <- max(data$y_max) + 1
+
+  x_range_lo <- min(x_breaks) * 0.7
+  x_range_hi <- max(c(x_breaks, data$or_uci95), na.rm = TRUE) * 1.3
+
+  # Text column x-positions (log scale) 
+  log_lo   <- log2(x_range_lo * 0.001)
+  log_hi   <- log2(x_range_hi)
+  log_span <- log_hi - log_lo
+
+  col_x <- list(
+    group   = 2^(log_lo + log_span * 0.01),
+    outcome = 2^(log_lo + log_span * 0.12),
+    nsnp    = 2^(log_lo + log_span * 0.22),
+    Sum_R   = 2^(log_lo + log_span * 0.27),
+    or      = 2^(log_lo + log_span * 0.32),
+    I2      = 2^(log_lo + log_span * 0.45),
+    Q       = 2^(log_lo + log_span * 0.50),
+    Q_pval  = 2^(log_lo + log_span * 0.55)
+  )
+
+  # Column header data frame (for geom_text, appears in each facet) 
+  col_header_df <- data.frame(
+    x     = unlist(col_x),
+    y     = header_label_y,
+    label = default_headers[names(col_x)],
+    stringsAsFactors = FALSE
+  )
+
+  # Plot
+  p <- ggplot(data, aes(x = or, y = y)) +
+    # Reference line at null
+    geom_vline(xintercept = ref_line, linetype = "solid", color = "grey40",
+               linewidth = 0.4) +
+    # CI error bars
+    geom_errorbarh(aes(xmin = or_lci95, xmax = or_uci95), height = 0,
+                   linewidth = 0.5) +
+    # Point estimates
+    geom_point(aes(shape = (outcome == "Meta-analysis")),
+               size = point_size, color = point_color) +
+    scale_shape_manual(values = c("TRUE" = 18, "FALSE" = 16), guide = "none") +
+    # Column headers
+    geom_text(data = col_header_df,
+              aes(x = x, y = y, label = label),
+              hjust = 0, size = header_size, fontface = "bold",
+              inherit.aes = FALSE) +
+    # Group headers (bold) 
+    geom_text(data = header_df,
+              aes(x = col_x$group, y = y, label = group_label),
+              hjust = 0, size = text_size, fontface = "bold",
+              inherit.aes = FALSE) +
+    # Outcome labels 
+    geom_text(aes(x = col_x$outcome, y = y, label = outcome),
+              hjust = 0, size = text_size) +
+    # N_snp
+    geom_text(aes(x = col_x$nsnp, y = y, label = nsnp_text),
+              hjust = 0.5, size = text_size) +
+    # Sum_R
+    geom_text(aes(x = col_x$Sum_R, y = y, label = Sum_R_text),
+              hjust = 0, size = text_size) +
+    # OR (95% CI)
+    geom_text(aes(x = col_x$or, y = y, label = or_text),
+              hjust = 0, size = text_size) +
+    # I2 
+    geom_text(aes(x = col_x$I2, y = y, label = I2_text),
+              hjust = 0, size = text_size) +
+    # Q 
+    geom_text(aes(x = col_x$Q, y = y, label = Q_text),
+              hjust = 0, size = text_size) +
+    # Q_pval
+    geom_text(aes(x = col_x$Q_pval, y = y, label = Q_pval_text),
+              hjust = 0, size = text_size) +
+    # Facet by exposure 
+    facet_wrap(~ exposure, ncol = 1, scales = "free_y") +
+    # Scales
+    scale_x_continuous(
+      trans  = x_trans,
+      breaks = x_breaks,
+      labels = as.character(x_breaks)
+    ) +
+    scale_y_continuous(limits = c(y_min, y_max + 0.5), expand = c(0, 0)) +
+    # Theme 
+    labs(x = xlab, y = NULL) +
+    theme_classic() +
+    theme(
+      axis.line.y      = element_blank(),
+      axis.ticks.y     = element_blank(),
+      axis.text.y      = element_blank(),
+      axis.title.y     = element_blank(),
+      axis.line.x      = element_line(linewidth = 0.4),
+      axis.ticks.x     = element_line(linewidth = 0.4),
+      axis.text.x      = element_text(size = 9),
+      axis.title.x     = element_text(size = 9, hjust = 0.85),
+      strip.text        = element_text(size = 10, face = "bold", hjust = 0),
+      strip.background  = element_blank(),
+      plot.title        = element_text(size = 10, face = "bold", hjust = 0),
+      plot.margin       = margin(10, 20, 10, 10)
+    ) +
+    coord_cartesian(
+      xlim = c(x_range_lo * 0.001, x_range_hi),
+      clip = "off"
+    )
+
+  if (!is.null(title)) {
+    p <- p + ggtitle(title)
+  }
+  # return figure
+  return(p)
+}
+
+p_test <- forest_plot_mr(
+  data       = combine_plot,
+  point_shape = 15,
+  x_breaks   = c(0.25, 0.5, 1, 2, 4),
+  xlab       = "Odds Ratio (95% CI)",
+  title      = "MR Forest Plot: Metabolites and MASLD"
+)
+
+print(p_test)
+
+ggsave(here::here("output", "figures", "forest_plot_mr_v2.pdf"), p_test,
+       # cairo_pdf support better
+       width = 14, height = 6, units = "in", device = cairo_pdf)
+```
+
+# combine the figures together
+
+```{r}
+# / vertically stack, | place side by side
+fig_all <- fig_final / p_test +
+  plot_layout(heights = c(1, 1)) +
+  # re-tag all panels
+  plot_annotation(tag_levels = "A") +
+  theme(plot.tag = element_text(face = "bold"))
+
+fig_all
+
+# save
+ggsave(here::here("output", "figures", "Figure_3_Combined.pdf"), fig_all, width = 14, height = 12, units = "in", device = cairo_pdf)
+ggsave(here::here("output", "figures", "Figure_3_Combined.jpeg"), fig_all, width = 14, height = 12, units = "in", dpi = 300)
+
+```

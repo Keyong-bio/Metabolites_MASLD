@@ -1,0 +1,136 @@
+---
+title: "01_Outcomes"
+author: "Keyong Deng"
+date: "`r Sys.Date()`"
+output: html_document
+---
+# Including different outcome GWAS
+
+## 1.1 deCODE Summary
+
+```{r}
+library(here)
+library(data.table)
+
+source(here("config", "paths.R"))
+
+# GRCh38 (hg38) version
+outcome_deCODE <- fread(file.path(path_raw, "GWAS_MASLD", "NAFL_deCODE_sumstat.txt"))
+
+# filter based on MAF and info
+# summary(outcome1$MAF_PC)
+outcome_deCODE_f <- outcome_deCODE %>% 
+  dplyr::filter(MAF_PC > 1 & Info > 0.95) %>% 
+  dplyr::filter(!rsName == ".") %>% 
+  dplyr::select(rsName, Chrom, Pos, Amin, Amaj, Effect, Pval, MAF_PC) %>% 
+  dplyr::mutate(beta = log(Effect),
+         SE = abs(beta)/qnorm(Pval/2, lower.tail = F),
+         PHENO = "deCODE",
+         cases = 785,
+         controls = 48923,
+         sample_size = 785+48923) %>% 
+  dplyr::rename(SNP = rsName, chrom = Chrom, position = Pos, 
+                A1 = Amin, 
+                A2 = Amaj, 
+                BETA = beta, 
+                pvalue = Pval,  
+                EAF = MAF_PC) 
+
+# c("rs738409", "rs58542926", "rs641738", "rs1260326", "rs72613567") %in% outcome_deCODE$rsName
+# rm(outcome_deCODE)
+# 
+# outcome_deCODE %>% 
+#   filter(rsName %in% c("rs738409", "rs58542926", "rs641738", "rs1260326", "rs72613567") )
+```
+
+## 1.2 INTERMOUNTAIN Summary
+
+```{r}
+outcome_interM <- fread(file.path(path_raw, "GWAS_MASLD", "NAFL_INTERMOUNTAIN_sumstat.txt")) # hg38
+
+outcome_interM_f <- outcome_interM %>% 
+   dplyr::filter(MAF_PC > 1 & Info > 0.95) %>% 
+   dplyr::filter(!rsName == ".") %>% 
+   dplyr::select(rsName, Chrom, Pos, Amin, Amaj, Effect, Pval, MAF_PC) %>% 
+   dplyr::mutate(beta = log(Effect),
+          SE = abs(beta)/qnorm(Pval/2, lower.tail = F),
+          PHENO = "interM",
+          cases = 2134,
+          controls = 34433,
+          sample_size = 2134+34433) %>% 
+   dplyr::rename(SNP = rsName, chrom = Chrom, position = Pos, 
+                 A1 = Amin, 
+                 A2 = Amaj, 
+                 BETA = beta, 
+                 pvalue = Pval,  
+                 EAF = MAF_PC)
+
+rm(outcome_interM)
+```
+
+## 1.3 Biopsy-based Summary
+
+```{r}
+# "SNP", "pvalue", "chrom", "position", "A1", "A2", "OR", "BETA", "SE"
+outcome_biopsy <- fread(file.path(path_raw, "GWAS_MASLD", "biopsy_mafld_GWAS_GCST90011885.gz")) %>% 
+  dplyr::mutate(cases = 1483,
+         controls = 17781,
+         sample_size = 1483+17781,
+         PHENO = "NAFLD_Biopsy") %>% 
+  dplyr::select(variant_id, p_value, chromosome, base_pair_location, effect_allele, other_allele, lnOR, standard_error,
+         cases, controls, sample_size, PHENO) %>% 
+  dplyr::rename(SNP = variant_id, 
+                pvalue = p_value, chrom = chromosome, position = base_pair_location, 
+                A1 = effect_allele, A2 = other_allele,
+                BETA = lnOR, SE = standard_error)
+head(outcome_biopsy)
+```
+
+## 1.4 cALT Summary
+
+```{r}
+outcome_cALT <- fread(file = file.path(path_raw, "GWAS_MASLD", "NAFLD.EUR.MVP.2021.2.txt")) %>% 
+  dplyr::mutate( 
+    cases = 68725,
+    controls = 95472) %>% 
+  dplyr::rename(chrom = chr, position = pos, A1 = effect_allele, A2 = other_allele, EAF = eaf, 
+                BETA = beta, SE = se, pvalue = pval, 
+                sample_size = samplesize, 
+                PHENO = Phenotype) %>% 
+  dplyr::select(-OR)
+```
+
+## 1.5 Eletronic health record Summary
+
+```{r}
+outcome_EHR <- fread(file = file.path(path_raw, "GWAS_MASLD", "electronic health record_based_masld_gwas.gz")) %>%
+  dplyr::mutate(cases = 8434,
+        controls = 770180,
+        sample_size = 8434+770180,
+        PHENO = "EHR_MASLD") %>% 
+  dplyr::select(variant_id, chromosome, base_pair_location, effect_allele, other_allele, effect_allele_frequency,
+                beta, standard_error, p_value,  
+                cases, 
+                controls, 
+                sample_size, 
+                PHENO) %>% 
+  dplyr::rename(SNP = variant_id, pvalue = p_value, chrom = chromosome, position = base_pair_location, 
+                A1 = effect_allele, 
+                A2 = other_allele,
+                BETA = beta, 
+                SE = standard_error, 
+                EAF = effect_allele_frequency)
+```
+
+## 1.6 save outcome GWAS into one .RDS
+
+```{r}
+saveRDS(list(
+  data_deCODE = outcome_deCODE_f,
+  data_interM = outcome_interM_f,
+  data_biopsy = outcome_biopsy,
+  data_cALT = outcome_cALT,
+  data_EHR = outcome_EHR
+), file = here("output", "outcomes.rds"))
+```
+

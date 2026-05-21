@@ -1,0 +1,416 @@
+---
+title: "Sensitivity_analysis_revised"
+author: "Keyong Deng"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+# 1. packages
+
+```{r}
+library(meta)
+library(tibble)
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(here)
+library(ggplot2)
+library(patchwork)
+library(ggrepel)
+
+```
+
+# 2. data loading
+
+```{r}
+EPIC <- openxlsx::read.xlsx(xlsxFile = here("output", "tables", "EPIC_all_v2.xlsx"))
+CLSA <- openxlsx::read.xlsx(xlsxFile = here("output", "tables", "CLSA_select_all_v2.xlsx")) 
+```
+
+# 3. extract the analyticla results of other methods
+
+```{r}
+metabolites_of_interest <- c(
+  "1-(1-enyl-palmitoyl)-2-linoleoyl-GPC (p-16:0/18:2)",
+  "Cysteine-glutathione disulfide"
+) %>% tolower(.)
+
+EPIC_sens <- EPIC %>% 
+  dplyr::filter(exposure_rename %in% metabolites_of_interest) %>% 
+  dplyr::filter(method != "Inverse variance weighted (multiplicative random effects)") %>% 
+  dplyr::mutate(method = case_match(method,
+    "Inverse variance weighted (fixed effects)" ~ "Inverse variance weighted",
+    .default = method
+  )) %>% 
+  dplyr::select(-c("exposure", "b", "se", "pval", "lo_ci", "up_ci")) %>% 
+  dplyr::mutate(outcome = case_match(outcome,
+      "deCODE" ~ "deCODE_MASLD",
+      "interM" ~ "Intermountain_MASLD",
+      "NAFLD_MVP_cohort" ~ "MVP_MASLD",
+      "NAFLD_Biopsy" ~ "Biopsy_MASLD",
+      "EHR_MASLD" ~ "EHR_MASLD"
+  ))
+
+table(EPIC_sens$method)
+
+colnames(EPIC_sens)
+
+EPIC_sens_wider <- EPIC_sens %>% 
+  dplyr::mutate(across(c(or, or_lci95, or_uci95), ~ round(., 2))) %>% 
+  dplyr::mutate(OR_95CI = paste0(or, " (", or_lci95, ",",  or_uci95, ")")) %>% 
+  dplyr::select(-c(or, or_lci95, or_uci95)) %>% 
+  tidyr::pivot_wider(
+    names_from = method,
+    values_from = c(Q, Q_pval, Egger_intercept, E_se_i, E_pval_i, OR_95CI),
+    names_glue = "{.value} ({method})"
+  ) %>% 
+  dplyr::select(where(~ !all(is.na(.)))) %>% 
+  dplyr::rename(SNP_number = nsnp)
+
+write.xlsx(EPIC_sens_wider, file = here("output", "tables", "EPIC_sens_wider.xlsx"))
+# methods <- c("MR Egger", "Inverse variance weighted", "Simple mode", "Weighted median", "Weighted mode")
+# pattern <- paste0("_(", paste(methods, collapse = "|"), ")$")
+# names(EPIC_sens_wider) <- gsub(pattern, " (\\1)", names(EPIC_sens_wider))
+```
+
+# 4. plot the results using the forest plot
+
+```{r}
+EPIC_sens$method <- factor(EPIC_sens$method, levels = c(
+  "Inverse variance weighted",
+  "MR Egger",
+  "Weighted median",
+  #"Simple mode",
+  "Weighted mode"
+))
+
+select_metablites <- ggplot(EPIC_sens, aes(x = or, y = exposure_rename, color = method)) +
+  geom_point(position = position_dodge(width = 0.5)) +
+  geom_errorbarh(
+    aes(xmin = or_lci95,
+        xmax = or_uci95),
+    height = 0.2,
+    position = position_dodge(width = 0.5)
+  ) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  scale_x_log10() + 
+  # change the order of y-axis
+  scale_y_discrete(limits = rev) +
+  # coord_cartesian(xlim = c(0.5, 10)) + 
+  facet_grid(
+    cols = vars(outcome),
+    # scales = "free",
+    axes = "all",
+    axis.labels = "all_x"
+  ) +
+  labs(
+    x = "Odds ratio for incident MASLD (95% CI)\nper 1−SD increment in genetically predicted metabolite concentration",
+    y = NULL,
+    title = "Metabolites (EPIC-Norfolk & INTERVAL) to MASLD Risk (sensitivity analysis)"
+  ) + theme_bw() +  
+  theme(
+    legend.position = "bottom",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 8),
+    legend.key.size = unit(0.2, "cm"),
+    legend.box = "horizontal",
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.5),
+    panel.spacing = unit(0.3, "cm"),
+    panel.grid.major.x = element_line(color = "grey90", linewidth = 0.5), 
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, size = 10),
+    axis.title.x = element_text(size = 10),
+    axis.title.y = element_text(size = 10)
+  ) +
+  geom_hline(yintercept = 1.5, color = "black", linewidth = 0.5, linetype = "dashed") +
+  guides(color = guide_legend(
+    title = "MR methods",
+    override.aes = list(shape = 16, size = 3) # solid point and size = 3
+  )) +
+  ggsci::scale_color_nejm()
+
+# select_metablites
+select_metablites
+```
+
+```{r}
+CLSA_sens <- CLSA %>% 
+  dplyr::filter(exposure %in% metabolites_of_interest) %>% 
+  dplyr::filter(method != "Inverse variance weighted (multiplicative random effects)") %>% 
+  dplyr::mutate(method = case_match(method,
+    "Inverse variance weighted (fixed effects)" ~ "Inverse variance weighted",
+    .default = method
+  )) %>% 
+  dplyr::select(-c("b", "se", "pval", "lo_ci", "up_ci")) %>% 
+  dplyr::mutate(outcome = case_match(outcome,
+      "deCODE" ~ "deCODE_MASLD",
+      "interM" ~ "Intermountain_MASLD",
+      "NAFLD_MVP_cohort" ~ "MVP_MASLD",
+      "NAFLD_Biopsy" ~ "Biopsy_MASLD",
+      "EHR_MASLD" ~ "EHR_MASLD"
+  ))
+
+table(CLSA_sens$method)
+
+CLSA_sens_wider <- CLSA_sens %>% 
+    dplyr::mutate(across(c(or, or_lci95, or_uci95), ~ round(., 2))) %>% 
+    dplyr::mutate(OR_95CI = paste0(or, " (", or_lci95, ",",  or_uci95, ")")) %>% 
+    dplyr::select(-c(or, or_lci95, or_uci95)) %>% 
+    tidyr::pivot_wider(
+      names_from = method,
+      values_from = c(OR_95CI),
+      names_glue = "{.value} ({method})"
+    ) %>% 
+    dplyr::select(where(~ !all(is.na(.)))) %>% 
+    dplyr::rename(SNP_number = nsnp)
+write.xlsx(CLSA_sens_wider, file = here("output", "tables", "CLSA_sens_wider.xlsx"))
+
+# save the EPIC and CLSA sens results into multiple sheets
+# write.xlsx(
+#   list("EPIC_sens" = EPIC_sens_wider, 
+#        "CLSA_sens" = CLSA_sens_wider),
+#   file = here::here("output", "tables", "Sensitivity_Analysis_All.xlsx")
+# )
+
+CLSA_sens$method <- factor(CLSA_sens$method, levels = c(
+  "Wald ratio", "Inverse variance weighted"
+))
+
+select_metablites_clsa <- ggplot(CLSA_sens, aes(x = or, y = exposure, color = method)) +
+  geom_point(position = position_dodge(width = 0.5)) +
+  geom_errorbarh(
+    aes(xmin = or_lci95,
+        xmax = or_uci95),
+    height = 0.05,
+    position = position_dodge(width = 0.5)
+  ) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  scale_x_log10() + 
+  # change the order of y-axis
+  scale_y_discrete(limits = rev) +
+  # coord_cartesian(xlim = c(0.5, 10)) + 
+  facet_grid(
+    cols = vars(outcome),
+    scales = "free_y", 
+    space = "free_y" 
+  ) +
+  labs(
+    x = "Odds ratio for incident MASLD (95% CI)\nper 1−SD increment in genetically predicted metabolite concentration",
+    y = NULL,
+    title = "Metabolites (CLSA) to MASLD Risk (sensitivity analysis)"
+  ) + theme_bw() +  
+  theme(
+    legend.position = "bottom",
+    legend.title = element_blank(),
+    legend.text = element_text(size = 8),
+    legend.key.size = unit(0.2, "cm"),
+    legend.box = "horizontal",
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.5),
+    panel.spacing = unit(0.3, "cm"),
+    panel.grid.major.x = element_line(color = "grey90", linewidth = 0.5), 
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, size = 10),
+    axis.title.x = element_text(size = 10),
+    axis.title.y = element_text(size = 10)
+  ) +
+  geom_hline(yintercept = 1.5, color = "black", linewidth = 0.5, linetype = "dashed") +
+  guides(color = guide_legend(
+    title = "MR methods",
+    override.aes = list(shape = 16, size = 3) # solid point and size = 3
+  )) +
+  ggsci::scale_color_nejm()
+
+select_metablites_clsa
+```
+
+# 5. Combine the results
+
+```{r}
+sens_all <- select_metablites / select_metablites_clsa +
+  plot_layout(heights = c(1, 1)) +
+  # re-tag all panels
+  plot_annotation(tag_levels = "A") +
+  theme(plot.tag = element_text(face = "bold"))
+
+sens_all
+
+ggsave(here::here("output", "figures", "SFigure_sens.pdf"), sens_all, width = 14, height = 12, units = "in", device = cairo_pdf)
+ggsave(here::here("output", "figures", "SFigure_sens.jpeg"), sens_all, width = 14, height = 12, units = "in", dpi = 300)
+```
+
+# 6. Loo analysis
+
+```{r}
+# Leave-one-SNV-out analysis in the MR analysis of metabolites
+df <- readRDS(file = here("output", "mr_related_EPIC_CLSA_v2.rds"))
+
+harmonized_EPIC <- df$harmonized_EPIC
+
+harmonized_EPIC_flt <- lapply(harmonized_EPIC, function(out_list) {
+   lapply(out_list, steiger_fun)
+  })
+
+# filter SNPs with significant associations with outcome
+harmonized_EPIC_flt <- lapply(harmonized_EPIC_flt, function(out_list) {
+  lapply(out_list, function(x) {
+    x %>% dplyr::filter(pval.outcome > 5e-8)
+  })
+})
+
+harmonized_EPIC_flt <- lapply(harmonized_EPIC_flt, function(out_list) {       
+    keep <- sapply(out_list, function(x) !is.null(x) && nrow(x) > 0)
+    out_list[as.logical(keep)]                                         
+  })
+
+harmonized_EPIC_flt <- harmonized_EPIC_flt[sapply(harmonized_EPIC_flt, length) == 5]
+
+exposure_labels <- c(
+  M35159 = "cysteine-glutathione disulfide",
+  M52682 = "1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)")
+
+exposure_interest <- c("cysteine-glutathione disulfide", 
+                       "1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)")
+
+perform_loo_analysis <- function(data_nest, exposure_interest, exposure_labels){
+  library(patchwork)
+  
+  all_plots <- list()
+  
+  for (i in seq_along(data_nest)) {
+    for (j in seq_along(data_nest[[i]])) {
+      temp <- data_nest[[i]][[j]] %>% 
+        dplyr::mutate(outcome = case_match(outcome,
+      "deCODE" ~ "deCODE_MASLD",
+      "interM" ~ "Intermountain_MASLD",
+      "NAFLD_MVP_cohort" ~ "MVP_MASLD",
+      "NAFLD_Biopsy" ~ "Biopsy_MASLD",
+      "EHR_MASLD" ~ "EHR_MASLD"
+  ))
+      metab_name <- temp$exposure[[1]]
+      
+      if (metab_name %in% names(exposure_labels)) {
+        metab_name <- exposure_labels[[metab_name]]
+      } 
+      
+      cohort <- temp$outcome[[1]]
+      if (!metab_name %in% exposure_interest) next 
+      
+      res_loo <- TwoSampleMR::mr_leaveoneout(temp)
+      if (nrow(res_loo) == 0) next 
+      
+      p1 <- TwoSampleMR::mr_leaveoneout_plot(res_loo)[[1]] +
+        ggtitle(cohort) +
+        theme(
+          axis.title.x = element_text(size = 12),
+          axis.title.y = element_text(size = 12),
+          axis.text.x = element_text(size = 10),
+          axis.text.y = element_text(size = 10)
+        )
+      
+      if (is.null(all_plots[[metab_name]])) all_plots[[metab_name]] <- list() 
+      all_plots[[metab_name]][[cohort]] <- p1
+    }
+  }
+  
+  print(names(all_plots))
+  
+  final_plots <- list()
+  
+  for (metab in names(all_plots)) {
+    plots <- all_plots[[metab]]
+    combined <- wrap_plots(plots, nrow = 1) +
+      plot_annotation(title = metab,
+                      theme = theme(
+                        plot.title = element_text(size = 16, face = "bold", hjust = 0.5)
+                        ))
+    
+  final_plots[[metab]] <- wrap_elements(full = combined) 
+  }
+  
+  final <- wrap_plots(final_plots, ncol = 1) & 
+    theme(plot.margin = margin(t = 10, b = 30, unit = "pt"))
+  
+  return(final)
+  # ggsave(final, 
+  #        file = here::here("output", "figures", "combined.pdf"),
+  #        width = 7 * max(sapply(all_plots, length)), 
+  #        height = 10 * length(final_plots))
+}
+
+sapply(harmonized_EPIC[[1]], function(x) x$outcome[[1]])
+
+loo_epic <- perform_loo_analysis(harmonized_EPIC_flt, exposure_interest, exposure_labels)
+loo_epic
+```
+
+# single snp plot and scatter plot
+
+```{r}
+source(file = "single_snp_analysis.R")
+single_snp_plot_epic <- perform_single_snp_analysis(harmonized_EPIC_flt, exposure_interest, exposure_labels)
+
+source(file = "scatter_plot_analysis.R")
+plot_scatter(harmonized_EPIC_flt, exposure_interest, exposure_labels)
+```
+
+# CLSA plots
+
+```{r}
+harmonized_CLSA <- df$harmonized_CLSA
+
+exposure_labels_clsa <- c(
+  `cysteine-glutathione disulfide` = "cysteine-glutathione disulfide",
+  `1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)` = "1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)")
+
+# 4-methyl-2-oxopentanoate_5e-08 -> remove the _5e-0
+for (i in seq_along(harmonized_CLSA)) {
+  for (j in seq_along(harmonized_CLSA[[i]])) {
+    harmonized_CLSA[[i]][[j]]$exposure <- gsub("_5e-08$", "", harmonized_CLSA[[i]][[j]]$exposure) %>% tolower(.)
+  }
+}
+
+loo_clsa <- perform_loo_analysis(harmonized_CLSA, exposure_interest, exposure_labels_clsa)
+
+filter_clsa <- list()
+for (i in seq_along(harmonized_CLSA)) {
+  for (j in seq_along(harmonized_CLSA[[i]])) {
+     metab_name <- harmonized_CLSA[[i]][[j]]$exposure[[1]]
+     if (metab_name %in% names(exposure_labels_clsa)) {
+       metab_name <- exposure_labels_clsa[[metab_name]]
+     }
+    if (metab_name %in% exposure_interest){
+       filter_clsa <- c(filter_clsa, list(harmonized_CLSA[[i]][[j]])) 
+    }
+  }
+}
+
+names(exposure_labels_clsa)
+
+single_snp_plot_clsa <- perform_single_snp_analysis(harmonized_CLSA, exposure_interest, exposure_labels_clsa, 
+                                               include_methods = c("mr_ivw"))
+single_snp_plot_clsa$forest
+
+loo_snp_plot <- wrap_elements(loo_epic) / wrap_elements(loo_clsa) +
+  plot_layout(heights = c(1, 1)) +
+  plot_annotation(tag_levels = "A") +
+  theme(plot.tag = element_text(face = "bold"))
+
+loo_snp_plot
+
+ggsave(here::here("output", "figures", "loo_snp_plot.pdf"), loo_snp_plot, width = 30, height = 12, units = "in", device = cairo_pdf)
+ggsave(here::here("output", "figures", "loo_snp_plot.jpeg"), loo_snp_plot, width = 30, height = 12, units = "in", dpi = 300)
+
+single_snp_plot <-  wrap_elements(single_snp_plot_epic$forest) / wrap_elements(single_snp_plot_clsa$forest)  +
+  plot_layout(heights = c(1, 1)) +
+  # re-tag all panels
+  plot_annotation(tag_levels = "A") +
+  theme(plot.tag = element_text(face = "bold"))
+
+single_snp_plot
+
+ggsave(here::here("output", "figures", "single_snp_plot.pdf"), single_snp_plot, width = 30, height = 12, units = "in", device = cairo_pdf)
+ggsave(here::here("output", "figures", "single_snp_plot.jpeg"), single_snp_plot, width = 30, height = 12, units = "in", dpi = 300)
+```
+

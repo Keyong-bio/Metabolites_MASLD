@@ -97,7 +97,8 @@ print(
 n.ob <- df %>%
     group_by(obesity) %>%
     select(vars) %>%
-    summarise(across(everything(), ~ sum(!is.na(.)), .names = "n_{.col}")) %>%
+    summarise(across(everything(), ~ sum(!is.na(.)), 
+                     .names = "n_{.col}")) %>%
     pivot_longer(cols = starts_with("n_"),
                  names_to = "vars",
                  values_to = "n") %>%
@@ -1948,7 +1949,7 @@ cmr.n.nw <- df %>%
   ) %>% 
     mutate(
         outcome = case_when(
-            grepl("mr_real_liverfat_percent", outcome) ~ "Liver fat %",
+        grepl("mr_real_liverfat_percent", outcome) ~ "Liver fat %",
         grepl("ALAT", outcome) ~ "ALT",
         grepl("ASAT", outcome) ~ "AST",
         grepl("GGT", outcome) ~ "GGT",
@@ -2896,6 +2897,7 @@ analyze_group <- function(data, group_results) {
   }
   return(group_results)
 }
+
 # Perform analysis for each group
 group_DecreasedBMI_results <- analyze_group(group_DecreasedBMI, group_DecreasedBMI_results)
 group_DecreasedBMI_results$Group <- "Decreased BMI"
@@ -2917,8 +2919,8 @@ combined_groups_f <- combined_groups_changes %>%
                   "N_Decreased BMI", "median_iqr_Decreased BMI",  "p_val_Decreased BMI",
                   "N_Increased BMI", "median_iqr_Increased BMI",  "p_val_Increased BMI") %>% 
     dplyr::rename(trait = Variable) %>% 
-  dplyr::arrange(factor(trait, levels=vars.fu))%>%
-  dplyr::mutate(Characteristic = case_when(
+    dplyr::arrange(factor(trait, levels=vars.fu))%>%
+    dplyr::mutate(Characteristic = case_when(
      grepl("gender", trait) ~ "Sex",
      grepl("age", trait) ~ "Age, years",
      grepl("Diff_year", trait) ~ "Duration, years",

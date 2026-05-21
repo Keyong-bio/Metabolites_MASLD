@@ -1,0 +1,654 @@
+---
+title: "Harmonization"
+author: "Keyong Deng"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+# Load package
+```{r}
+# rm(list = ls())
+
+pacman::p_load(
+  data.table,
+  ieugwasr,
+  openxlsx,
+  dplyr,
+  TwoSampleMR,
+  stringr,
+  tidyr,
+  gwasrapidd,
+  purrr,
+  MRPRESSO,
+  here,
+  LDlinkR,
+  conflicted
+)
+
+source(here::here("Rmd", "Functions.R"))
+
+# identification the missing snps
+conflicts_prefer(dplyr::setdiff)
+conflicts_prefer(dplyr::intersect)
+conflicts_prefer(dplyr::union)
+```
+
+# Data
+
+```{r}
+Exposure_df <- readRDS(here("output", "exposure.rds"))
+Outcome_df <- readRDS(here("output", "outcomes.rds"))
+```
+
+# Clean the exposure
+
+## EPIC Look for the proxy snps if missing in the results
+
+```{r warning=FALSE, message=FALSE}
+Exposure_EPIC <- lapply(Exposure_df$EPIC_Exposure, function(x){
+  dplyr::rename(x, 
+                SNP = rsid,
+                pval.exposure = pval) 
+})
+
+# find missing SNP
+snps_need_proxy_EPIC <- lapply(Outcome_df, function(out) {
+    lapply(Exposure_EPIC, function(x) {  
+      find_missing_SNP(exp_dat = x, out_dat = out)
+    })                      
+})
+
+# look for the proxy snps
+out_full_EPIC <- lapply(names(Outcome_df), function(nm) {
+  prep_func(snp_proxy = snps_need_proxy_EPIC[[nm]],
+            out_full = Outcome_df[[nm]],
+            input = Exposure_EPIC)
+})
+
+# format the outcome dataset
+names(out_full_EPIC) <- names(Outcome_df)
+
+out_full_EPIC_2 <- lapply(seq_along(Exposure_EPIC), function(i) {
+  exp <- Exposure_EPIC[[i]]
+  
+  # for every single exposure, loop by all 5 outcomes
+  lapply(names(Outcome_df), function(gwas){
+    # start from the original outcome, then add only proxies for this exposure
+    original_snps <- Outcome_df[[gwas]]$SNP
+    augmented <- out_full_EPIC[[gwas]] 
+    
+    # keep rows from the original outcome OR proxy rows whose SNP is in this exposure
+    keep_rows <- augmented$SNP %in% original_snps | augmented$SNP %in% exp$SNP 
+    out_filtered <- augmented[keep_rows, ]
+    out_func(
+      out_GWAS = out_filtered %>% as.data.frame(),
+      snp_exposure = exp$SNP
+    )
+  }) %>% setNames(names(Outcome_df))
+})
+
+```
+
+# Harmonization data
+## EPIC
+
+```{r warning=FALSE, message=FALSE}
+# identify metabolites where any of the outcomes is null
+keep_idx <- sapply(out_full_EPIC_2, function(out_list) {
+  all(sapply(out_list, function(x) !is.null(x) && nrow(x) > 0))
+})
+
+# filter both lists to keep only valid metabolites
+out_full_EPIC_2_clean <- out_full_EPIC_2[keep_idx]
+Exposure_EPIC_clean <- Exposure_EPIC[keep_idx]
+
+# remove the null 
+out_full_EPIC_2_clean <- out_full_EPIC_2_clean[!sapply(out_full_EPIC_2_clean, is.null)]
+Exposure_EPIC_clean <- Exposure_EPIC_clean[!sapply(Exposure_EPIC_clean, is.null)]
+
+harmonized_EPIC <- lapply(seq_along(out_full_EPIC_2_clean), function(i) { 
+    exp_dat <- Exposure_EPIC_clean[[i]]
+    out_list <- out_full_EPIC_2_clean[[i]]
+    
+    result <- lapply(seq_along(out_list), function(j) {
+      
+      out_dat <- out_list[[j]]
+      
+      # skip if empty or no overlapping SNPs
+      if (is.null(out_dat) || nrow(out_dat) == 0) return(NULL)
+      if (!any(exp_dat$SNP %in% out_dat$SNP)) return(NULL)
+      
+      tryCatch( {
+        temp <- TwoSampleMR::harmonise_data(                                                     
+        exposure_dat = exp_dat,
+        outcome_dat = out_dat,                                                
+        action = 2
+      ) %>% as.data.frame() %>% 
+        dplyr::filter(mr_keep == TRUE)
+      }, error = function(e) {
+        message("Error at metabolites", i, ", outcome ", j, ":", e$message)
+        return(NULL)
+      })
+    }) 
+  })   
+
+harmonized_EPIC <- lapply(harmonized_EPIC, function(out_list) {       
+    keep <- sapply(out_list, function(x) !is.null(x) && nrow(x) > 0)
+    out_list[as.logical(keep)]                                         
+  })
+names(harmonized_EPIC) <- names(Exposure_EPIC_clean)
+
+harmonized_EPIC_flt <- lapply(harmonized_EPIC, function(out_list) {
+   lapply(out_list, steiger_fun)
+  })
+
+# filter SNPs with significant associations with outcome
+harmonized_EPIC_flt <- lapply(harmonized_EPIC_flt, function(out_list) {
+  lapply(out_list, function(x) {
+    x %>% dplyr::filter(pval.outcome > 5e-8)
+  })
+})
+
+harmonized_EPIC_flt <- lapply(harmonized_EPIC_flt, function(out_list) {       
+    keep <- sapply(out_list, function(x) !is.null(x) && nrow(x) > 0)
+    out_list[as.logical(keep)]                                         
+  })
+
+harmonized_EPIC_flt <- harmonized_EPIC_flt[sapply(harmonized_EPIC_flt, length) == 5]
+length(harmonized_EPIC_flt) # 50 metabolites
+
+```
+
+# Perform the MR analysis
+## EPIC
+
+```{r warning=FALSE, message=FALSE}
+mr_results_EPIC <- lapply(harmonized_EPIC_flt, mr_full) 
+mr_all_EPIC <- dplyr::bind_rows(lapply(mr_results_EPIC, dplyr::bind_rows))
+
+mr_all_EPIC_filter <- mr_all_EPIC %>% 
+  dplyr::filter(method == "Inverse variance weighted (fixed effects)" | method == "Wald ratio")  %>% 
+  dplyr::filter(pval < 0.05)
+
+mr_all_EPIC_filter
+```
+
+# rename the metabolite name
+
+```{r warning=FALSE, message=FALSE}
+
+# data_neo_merged_keep <- read.xlsx(xlsxFile = "../output/reports/data_neo_merged_keep.xlsx")
+data_neo_merged_keep <- read.xlsx(xlsxFile = here::here("output", "reports", "data_neo_merged_keep.xlsx"))
+
+data_neo_merged_keep$MA_code_new <- paste0("M", sprintf("%05d", data_neo_merged_keep$MA_code))
+
+mr_all_EPIC$exposure %in% data_neo_merged_keep$MA_code_new
+
+# rename 
+idx <- match(mr_all_EPIC$exposure, data_neo_merged_keep$MA_code_new)
+
+mr_all_EPIC$exposure_rename <- data_neo_merged_keep$Metabolite_Name_lower[idx]
+
+# relocate the new column after the MA_code
+mr_all_EPIC <- mr_all_EPIC %>%
+  dplyr::relocate(exposure_rename, .after = exposure)
+
+mr_all_EPIC_select <- mr_all_EPIC %>% 
+  # select(exposure, exposure_rename, outcome, nsnp, method, or, or_lci95, or_uci95) %>% 
+  dplyr::filter(exposure %in% unique(mr_all_EPIC_filter$exposure))
+
+write.xlsx(mr_all_EPIC_select, file = here("output", "tables", "EPIC_mr_full_select_v2.xlsx"))
+
+EPIC_Main <- mr_all_EPIC_select  %>% 
+  dplyr::filter(method == "Inverse variance weighted (fixed effects)" | method == "Wald ratio") 
+
+write.xlsx(EPIC_Main, file = here("output", "tables", "EPIC_main_v2.xlsx"))
+write.xlsx(mr_all_EPIC, file = here("output", "tables", "EPIC_all_v2.xlsx"))
+```
+
+# Run the similar analytical methods using CLSA population
+
+```{r warning=FALSE, message=FALSE}
+Exposure_CLSA <- lapply(Exposure_df$CLSA_Exposure, function(x){
+  dplyr::rename(x, 
+                SNP = rsid,
+                pval.exposure = pval) 
+})
+
+# identification the missing snps
+snps_need_proxy_CLSA <- lapply(Outcome_df, function(out) {
+    lapply(Exposure_CLSA, function(x) {  
+      find_missing_SNP(exp_dat = x, out_dat = out)
+    })                      
+})
+
+# look for the proxy snps
+out_full_CLSA <- lapply(names(Outcome_df), function(nm) {
+  prep_func(snp_proxy = snps_need_proxy_CLSA[[nm]],
+            out_full = Outcome_df[[nm]],
+            input = Exposure_CLSA)
+})
+
+# format the outcome dataset
+names(out_full_CLSA) <- names(Outcome_df)
+
+out_full_CLSA_2 <- lapply(seq_along(Exposure_CLSA), function(i) {
+  exp <- Exposure_CLSA[[i]]
+  
+  # for every single exposure, loop by all 5 outcomes
+  lapply(names(Outcome_df), function(gwas){
+    # start from the original outcome, then add only proxies for this exposure
+    original_snps <- Outcome_df[[gwas]]$SNP
+    augmented <- out_full_CLSA[[gwas]] 
+    
+    # keep rows from the original outcome OR proxy rows whose SNP is in this exposure
+    keep_rows <- augmented$SNP %in% original_snps | augmented$SNP %in% exp$SNP 
+    out_filtered <- augmented[keep_rows, ]
+    out_func(
+      out_GWAS = out_filtered %>% as.data.frame(),
+      snp_exposure = exp$SNP
+    )
+  }) %>% setNames(names(Outcome_df))
+})
+
+# out_full_CLSA_2 <- lapply(Exposure_CLSA, function(exp) {
+#   # for every single exposure, loop by all 5 outcomes
+#   lapply(out_full_CLSA, function(gwas){
+#     out_func(
+#       out_GWAS = gwas %>% as.data.frame(),
+#       snp_exposure = exp$SNP
+#     )
+#   })
+# })
+```
+
+# Harmonization with CLSA
+
+```{r warning=FALSE, message=FALSE}
+# identify metabolites where any of the outcomes is null
+keep_idx_clsa <- sapply(out_full_CLSA_2, function(out_list) {
+  all(sapply(out_list, function(x) !is.null(x) && nrow(x) > 0))
+})
+
+# filter both lists to keep only valid metabolites
+out_full_CLSA_2_clean <- out_full_CLSA_2[keep_idx_clsa]
+Exposure_CLSA_clean <- Exposure_CLSA[keep_idx_clsa]
+
+# remove the null 
+out_full_CLSA_2_clean <- out_full_CLSA_2_clean[!sapply(out_full_CLSA_2_clean, is.null)]
+Exposure_CLSA_clean <- Exposure_CLSA_clean[!sapply(Exposure_CLSA_clean, is.null)]
+
+harmonized_CLSA <- lapply(seq_along(out_full_CLSA_2_clean), function(i) { 
+    exp_dat <- Exposure_CLSA_clean[[i]]
+    out_list <- out_full_CLSA_2_clean[[i]]
+    
+    result <- lapply(seq_along(out_list), function(j) {
+      
+      out_dat <- out_list[[j]]
+      
+      # skip if empty or no overlapping SNPs
+      if (is.null(out_dat) || nrow(out_dat) == 0) return(NULL)
+      if (!any(exp_dat$SNP %in% out_dat$SNP)) return(NULL)
+      
+      tryCatch( {
+        temp <- TwoSampleMR::harmonise_data(                                             
+        exposure_dat = exp_dat,
+        outcome_dat = out_dat,                                                
+        action = 2
+      ) %>% as.data.frame() %>% 
+        dplyr::filter(mr_keep == TRUE)
+      }, error = function(e) {
+        message("Error at metabolites", i, ", outcome ", j, ":", e$message)
+        return(NULL)
+      })
+    }) 
+    
+    # remove empty results
+    result <- result[!sapply(result, is.null)]
+    
+    result <- result[sapply(result, function(x) nrow(x) > 0)]
+    lapply(result, steiger_fun)
+    
+  })   
+
+new_names <- c("data_deCODE", "data_interM", "data_biopsy", "data_cALT", "data_EHR")
+
+harmonized_CLSA <- harmonized_CLSA[sapply(harmonized_CLSA, length) == 5]
+
+harmonized_CLSA <- lapply(harmonized_CLSA, function(out_list) {                   
+    names(out_list) <- new_names                                                 
+    out_list                                                                        
+  })   
+
+harmonized_CLSA <- lapply(harmonized_CLSA, function(out_list) {       
+    keep <- sapply(out_list, function(x) !is.null(x) && nrow(x) > 0)
+    out_list[as.logical(keep)]                                         
+  })
+
+# filter SNPs with significant associations with outcome
+harmonized_CLSA_flt <- lapply(harmonized_CLSA, function(out_list) {
+  lapply(out_list, function(x) {
+    x %>% dplyr::filter(pval.outcome > 5e-8)
+  })
+})
+
+harmonized_CLSA_flt <- lapply(harmonized_CLSA_flt, function(out_list) {       
+    keep <- sapply(out_list, function(x) !is.null(x) && nrow(x) > 0)
+    out_list[as.logical(keep)]                                         
+  })
+
+harmonized_CLSA_flt <- harmonized_CLSA_flt[sapply(harmonized_CLSA_flt, length) == 5]
+length(harmonized_CLSA_flt) # 36 metabolites
+```
+
+# Perform MR analysis with CLSA
+
+```{r}
+mr_results_CLSA <- lapply(harmonized_CLSA_flt, mr_full) 
+
+mr_all_CLSA <- dplyr::bind_rows(lapply(mr_results_CLSA, dplyr::bind_rows))
+
+mr_all_CLSA <- mr_all_CLSA %>% 
+  # dplyr::select(exposure, outcome, nsnp, method, or, or_lci95, or_uci95) %>% 
+  dplyr::mutate(exposure = gsub("_5e-08", "", exposure),
+                exposure = tolower(exposure))
+
+mr_all_CLSA_filter <- mr_all_CLSA %>% 
+  dplyr::filter(method == "Inverse variance weighted (fixed effects)" | method == "Wald ratio")  %>% 
+  dplyr::filter(pval < 0.05) %>% pull(exposure) %>% unique()
+
+mr_all_CLSA_select <- mr_all_CLSA %>% 
+  dplyr::filter(exposure %in% mr_all_CLSA_filter)
+
+mr_all_CLSA_main <- mr_all_CLSA %>% 
+  dplyr::filter(exposure %in% mr_all_CLSA_filter) %>% 
+  dplyr::filter(method == "Inverse variance weighted (fixed effects)" | method == "Wald ratio")
+
+write.xlsx(mr_all_CLSA_main, file = here("output", "tables", "CLSA_main_v2.xlsx"))
+write.xlsx(mr_all_CLSA_select, file = here("output", "tables", "CLSA_select_sens_v2.xlsx"))
+write.xlsx(mr_all_CLSA, file = here("output", "tables", "CLSA_select_all_v2.xlsx"))
+```
+
+# overlap of metabolites
+
+```{r}
+temp <- base::intersect(mr_all_CLSA_main$exposure, EPIC_Main$exposure_rename)
+
+# read in the neo cross-sectional results
+# neo_metabolites <- openxlsx::read.xlsx(here::here("output", "Metabolites-to-Prevalent-MASLD.xlsx"))
+
+# neo_metabolites$Metabolite_Name <- neo_metabolites$Metabolite.Name %>%
+#   gsub(" \\*", "", .) %>%
+#   gsub("\\[[0-9]\\]", "", .) %>%
+#   gsub("\\*", "", .) %>%
+#   gsub("X - ", "X-", .) %>%
+#   trimws() %>% 
+#   tolower()
+# 
+# neo_metabolites_filter <- neo_metabolites %>% 
+#   dplyr::filter(p_adj_fdr < 0.05 & p_adj_bonf < 0.05)
+
+# temp2 <- base::intersect(temp, neo_metabolites_filter$Metabolite_Name)
+
+# select those from the temp2
+# mr_main_overlap <- bind_rows(mr_all_CLSA_main %>% 
+#   dplyr::filter(exposure %in% temp2) %>% 
+#   dplyr::mutate(dataset = "Canada"),
+#   EPIC_Main %>% 
+#     dplyr::select(-exposure) %>% 
+#     dplyr::rename(exposure = exposure_rename) %>% 
+#     dplyr::filter(exposure %in% temp2) %>% 
+#     dplyr::mutate(dataset = "UK")
+#   )
+
+# export the overlapped results
+# writexl::write_xlsx(mr_main_overlap, here::here("output", "tables", "mr_main_overlap.xlsx"))
+```
+
+# Save the files
+
+```{r}
+saveRDS(list(
+  out_full_EPIC = out_full_EPIC,
+  out_full_EPIC_2 = out_full_EPIC_2,
+  harmonized_EPIC = harmonized_EPIC,
+  out_full_CLSA = out_full_CLSA,
+  out_full_CLSA_2 = out_full_CLSA_2,
+  harmonized_CLSA = harmonized_CLSA
+), file = here("output", "mr_related_EPIC_CLSA_v2.rds"))
+```
+
+# Run the MRPRESSO analysis
+
+```{r}
+df <- readRDS(file = here("output", "mr_related_EPIC_CLSA_v2.rds"))
+
+# EPIC
+harmonized_EPIC <- df$harmonized_EPIC
+
+harmonized_EPIC_flt <- lapply(harmonized_EPIC, function(out_list) {
+   lapply(out_list, steiger_fun)
+  })
+
+# filter SNPs with significant associations with outcome
+harmonized_EPIC_flt <- lapply(harmonized_EPIC_flt, function(out_list) {
+  lapply(out_list, function(x) {
+    x %>% dplyr::filter(pval.outcome > 5e-8)
+  })
+})
+
+harmonized_EPIC_flt <- lapply(harmonized_EPIC_flt, function(out_list) {       
+    keep <- sapply(out_list, function(x) !is.null(x) && nrow(x) > 0)
+    out_list[as.logical(keep)]                                         
+  })
+
+harmonized_EPIC_flt <- harmonized_EPIC_flt[sapply(harmonized_EPIC_flt, length) == 5]
+
+presso_res_epic <- lapply(harmonized_EPIC_flt, function(outlist){
+  lapply(outlist, function(d){
+    mr_presso_full(
+      dat = d,
+      EXPOSURE = d$exposure[1],
+      OUTCOME  = d$outcome[1]
+    )
+  })
+})
+
+# skip the null results
+presso_res_epic_clean <- lapply(unlist(presso_res_epic, recursive = FALSE), function(df){
+  if (!is.null(df)){
+     df$global_test_pvalue <- as.numeric(gsub("<", "", df$global_test_pvalue))
+     if(!is.null(df$distortion_test_pvalue) && length(df$distortion_test_pvalue) > 0) {
+       df$distortion_test_pvalue <- as.numeric(gsub("<", "", df$distortion_test_pvalue))
+     } else {
+       df$distortion_test_pvalue <- NA_real_ 
+     }
+  }
+  df
+})
+
+presso_combined_epic <- purrr::list_rbind(presso_res_epic_clean)
+
+presso_combined_epic_flt <- presso_combined_epic %>% 
+  dplyr::filter(exposure %in% c("M35159", "M52682")) %>% 
+  dplyr::mutate(exposure = case_match(exposure,
+    "M35159" ~ "cysteine-glutathione disulfide",
+    "M52682" ~ "1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)"
+  )) %>% 
+  dplyr::mutate(
+    outcome = case_match(outcome,
+      "deCODE" ~ "deCODE_MASLD",
+      "interM" ~ "Intermountain_MASLD",
+      "NAFLD_MVP_cohort" ~ "MVP_MASLD",
+      "NAFLD_Biopsy" ~ "Biopsy_MASLD",
+      "EHR_MASLD" ~ "EHR_MASLD"
+  )
+)
+
+# do.call(rbind, harmonized_EPIC_flt$M35159)  %>% 
+#   # dplyr::filter(palindromic == TRUE)
+#   dplyr::filter(outcome == "NAFLD_MVP_cohort")
+
+# CLSA
+harmonized_CLSA <- df$harmonized_CLSA
+
+new_names <- c("data_deCODE", "data_interM", "data_biopsy", "data_cALT", "data_EHR")
+
+harmonized_CLSA <- harmonized_CLSA[sapply(harmonized_CLSA, length) == 5]
+
+harmonized_CLSA <- lapply(harmonized_CLSA, function(out_list) {                   
+    names(out_list) <- new_names                                                 
+    out_list                                                                        
+  })   
+
+harmonized_CLSA <- lapply(harmonized_CLSA, function(out_list) {       
+    keep <- sapply(out_list, function(x) !is.null(x) && nrow(x) > 0)
+    out_list[as.logical(keep)]                                         
+  })
+
+# filter SNPs with significant associations with outcome
+harmonized_CLSA_flt <- lapply(harmonized_CLSA, function(out_list) {
+  lapply(out_list, function(x) {
+    x %>% dplyr::filter(pval.outcome > 5e-8)
+  })
+})
+
+harmonized_CLSA_flt <- lapply(harmonized_CLSA_flt, function(out_list) {       
+    keep <- sapply(out_list, function(x) !is.null(x) && nrow(x) > 0)
+    out_list[as.logical(keep)]                                         
+  })
+
+harmonized_CLSA_flt <- harmonized_CLSA_flt[sapply(harmonized_CLSA_flt, length) == 5]
+length(harmonized_CLSA_flt) # 36 metabolites
+
+presso_res_clsa <- lapply(harmonized_CLSA_flt, function(outlist){
+  lapply(outlist, function(d){
+    mr_presso_full(
+      dat = d,
+      EXPOSURE = d$exposure[1],
+      OUTCOME  = d$outcome[1]
+    )
+  })
+})
+
+# skip the null results
+presso_res_clsa_clean <- lapply(unlist(presso_res_clsa, recursive = FALSE), function(df){
+  if (!is.null(df)){
+     df$global_test_pvalue <- as.numeric(gsub("<", "", df$global_test_pvalue))
+     if(!is.null(df$distortion_test_pvalue) && length(df$distortion_test_pvalue) > 0) {
+       df$distortion_test_pvalue <- as.numeric(gsub("<", "", df$distortion_test_pvalue))
+     } else {
+       df$distortion_test_pvalue <- NA_real_ 
+     }
+  }
+  df
+})
+
+presso_combined_clsa <- purrr::list_rbind(presso_res_clsa_clean)
+
+writexl::write_xlsx(presso_combined_clsa, here::here("output", "tables", "presso_combined_clsa.xlsx"))
+writexl::write_xlsx(presso_combined_epic_flt, here::here("output", "tables", "presso_combined_epic_flt.xlsx")) 
+```
+
+# Export the selected IVs for Metabolites
+## EPIC
+
+```{r}
+harmonized_EPIC_flt
+
+combined_EPIC <- purrr::map_dfr(harmonized_EPIC_flt, function(x){
+  bind_rows(lapply(x, function(df) mutate(df, chr.outcome = as.character(chr.outcome))))
+}, .id = "metabolite")
+
+combined_EPIC <- combined_EPIC %>% 
+  select(-starts_with("id."), -chr.outcome, -starts_with("pval_"))
+
+combined_EPIC %>% 
+  dplyr::filter(steiger_dir == FALSE)
+```
+```{r}
+data_neo_merged_keep <- openxlsx::read.xlsx(xlsxFile = "../output/reports/data_neo_merged_keep.xlsx")
+data_neo_merged_keep$MA_code <- paste0("M", sprintf("%05d", data_neo_merged_keep$MA_code))
+
+combined_EPIC$metabolite %in% data_neo_merged_keep$MA_code 
+combined_EPIC$metabolite_name <- data_neo_merged_keep$Metabolite.Name[match(combined_EPIC$metabolite, data_neo_merged_keep$MA_code)]
+
+combined_EPIC <- combined_EPIC %>% 
+  dplyr::select(-metabolite, -exposure, -id) %>% 
+  dplyr::select(metabolite_name, everything()) 
+
+# select the 13 metabolites both in EPIC and CLSA
+EPIC <- openxlsx::read.xlsx(xlsxFile = here::here("output", "tables", "EPIC_all_v2.xlsx"))
+CLSA <- openxlsx::read.xlsx(xlsxFile = here("output", "tables", "CLSA_select_all_v2.xlsx")) 
+intersect_var <- intersect(unique(EPIC$exposure_rename), unique(CLSA$exposure)) # 32 metabolites
+
+# tolower (Metabolites_saved) %in% intersect_var
+Metabolites_saved <- readRDS("Metabolites_saved.rds") 
+intersect_var <- intersect_var[intersect_var %in% tolower(Metabolites_saved)] # 13 metabolites
+intersect_var
+
+combined_EPIC$metabolite_name <- combined_EPIC$metabolite_name %>%
+  gsub(" \\*", "", .) %>%
+  gsub("\\[[0-9]\\]", "", .) %>%
+  gsub("\\*", "", .) %>%
+  gsub("X - ", "X-", .) %>%
+  trimws() %>% 
+  tolower(.)
+
+combined_EPIC_flt <- combined_EPIC %>% 
+  dplyr::filter(metabolite_name %in% intersect_var) %>% 
+  dplyr::mutate(
+    outcome = case_match(outcome,
+      "deCODE" ~ "deCODE_MASLD",
+      "interM" ~ "Intermountain_MASLD",
+      "NAFLD_MVP_cohort" ~ "MVP_MASLD",
+      "NAFLD_Biopsy" ~ "Biopsy_MASLD",
+      "EHR_MASLD" ~ "EHR_MASLD"
+  )
+) %>% 
+  dplyr::relocate(outcome, .after = metabolite_name)
+
+unique(combined_EPIC_flt$metabolite_name) %>% length(.)
+
+# writexl::write_xlsx(combined_EPIC_flt, here::here("output", "tables", "combined_EPIC_selectedIVs.xlsx")) 
+```
+
+## CLSA
+```{r}
+harmonized_CLSA_flt
+
+combined_CLSA <- purrr::map_dfr(harmonized_CLSA_flt, function(x){
+  bind_rows(lapply(x, function(df) mutate(df, chr.outcome = as.character(chr.outcome))))
+}, .id = "metabolite") %>% 
+  dplyr::select(-metabolite, -starts_with("id."), -chr.outcome, -starts_with("pval_"), -id) %>% 
+  dplyr::mutate(metabolite_name = gsub("_5e-08$", "", exposure) %>% tolower(.)) %>% 
+  dplyr::relocate(metabolite_name) %>% 
+  dplyr::select(-exposure) %>%  
+  dplyr::mutate(
+    outcome = case_match(outcome,
+      "deCODE" ~ "deCODE_MASLD",
+      "interM" ~ "Intermountain_MASLD",
+      "NAFLD_MVP_cohort" ~ "MVP_MASLD",
+      "NAFLD_Biopsy" ~ "Biopsy_MASLD",
+      "EHR_MASLD" ~ "EHR_MASLD"
+  )
+) %>% 
+  dplyr::relocate(outcome, .after = metabolite_name) 
+
+# intersect_var %in% combined_CLSA$metabolite_name
+combined_CLSA_flt <- combined_CLSA %>% 
+  dplyr::filter(metabolite_name %in% intersect_var) 
+
+unique(combined_CLSA_flt$metabolite_name) %>% length(.)
+
+# writexl::write_xlsx(combined_CLSA_flt, here::here("output", "tables", "combined_CLSA_selectedIVs.xlsx")) 
+
+# save the selected IVs for 13 overlapped metabolites
+write.xlsx(
+  list("EPIC_IVs" = combined_EPIC_flt, 
+       "CLSA_IVs" = combined_CLSA_flt),
+  file = here::here("output", "tables", "Selected_IVs.xlsx")
+)
+
+```
+

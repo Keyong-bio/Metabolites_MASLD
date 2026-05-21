@@ -1,0 +1,497 @@
+---
+title: "00_NEO_Observational_study"
+author: "Keyong Deng"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+# Perform the logistic regression model for HTGC-associated metabolites and prevalent MASLD
+
+```{r warning=FALSE, message=FALSE}
+# Load packages
+pacman::p_load("conflicted",      # Package conflicts
+               "here",            # Relative directories
+               "dplyr",           # Data wrangling
+               "purrr",           # Functional programming
+               "stringr",         # Working with character strings
+               "tidyr",           # Pivoting data
+               "gtsummary",       # Summary table
+               "ggplot2",         # Data visualisation
+               "patchwork",       # Adding plots together
+               "gridExtra",       # Grid arrange plots
+               "haven",           # Read in data
+               "janitor"          # Clean column names
+)
+
+source(here("config", "paths.R"))
+
+# pkgs <- c("conflicted", "stringr", "gtsummary", "haven")
+# 
+# for (pkg in pkgs) {
+#   try(detach(paste0("package:", pkg), unload = TRUE, character.only = TRUE), silent = TRUE)
+# }
+
+# Fit model
+fit_regression <- function(outcome, exposure, covariates, data,
+                           family = gaussian(), exponentiate = FALSE) {
+  # Validate variables exist
+  required_vars <- unique(c(outcome, exposure, covariates))
+  missing_vars <- required_vars[!required_vars %in% names(data)]
+  
+  if (length(missing_vars) > 0) {
+    stop("Missing required variables: ", paste(missing_vars, collapse = ", "))
+  }
+
+  # Build formula and fit model
+  cov_str <- paste(covariates, collapse = " + ")
+  formula_obj <- as.formula(paste(outcome, "~", exposure, "+", cov_str))
+  model <- glm(formula_obj, data = data, family = family)
+
+  # Extract results (Wald CIs for consistency with Wald p-values)
+  coef_summary <- summary(model)$coefficients
+  est   <- coef_summary[exposure, "Estimate"]
+  p_col <- ncol(coef_summary)
+  p_val <- coef_summary[exposure, p_col] 
+  ci <- confint.default(model)[exposure, ]
+
+  tfn <- if (exponentiate) exp else identity
+
+  data.frame(
+    exposure = exposure,
+    outcome  = outcome,
+    beta = est,
+    beta_ci_lower = ci[1],
+    beta_ci_upper = ci[2],
+    estimate = tfn(est),
+    ci_lower = tfn(ci[1]),
+    ci_upper = tfn(ci[2]),
+    p_value  = p_val,
+    stringsAsFactors = FALSE
+  )
+}
+```
+
+# Load neo data
+## 1. perform the logistic regression for 118 HTGC-related metabolites
+
+```{r}
+neo_data <- read_dta(here::here("NEO_analyse_PP256_metabolomics_diet_MASLD_Deng_2026-02-03.dta"))
+
+neo_data_metabolite <- neo_data %>% 
+  dplyr::select(starts_with("MB_")) %>% 
+  lapply(attr, "label") %>% 
+  unlist() %>% 
+  tibble::enframe(name = "column", value = "label") %>% 
+  # dplyr::filter(str_count(label, ", ") > 1)
+  tidyr::separate(label, into = c("metabolites", "category"), sep = ",\\s*(?=[^,]*$)")
+  
+
+# Read in 118 metabolites associated with HTGC
+htgc_metabolites <- openxlsx::read.xlsx(file.path(path_raw, "liv15575-sup-0004-tables1.xlsx"), sheet = 1, startRow = 3, colNames = TRUE)
+htgc_metabolites$Metabolite.Name <- str_trim(htgc_metabolites$Metabolite.Name)
+htgc_metabolites <- htgc_metabolites %>%
+    mutate(Metabolite.Name = str_replace(Metabolite.Name, "\\s+\\*$", "*"))
+
+# htgc_metabolites$Metabolite.Name %in% neo_data_metabolite$metabolites
+# sum(!(htgc_metabolites$Metabolite.Name %in% neo_data_metabolite$metabolites))
+
+htgc_metabolites$Metabolite.Name[htgc_metabolites$Metabolite.Name == "oleoyl-oleoyl-glycerol (18:1/18:1) [1]*"] <- "oleoyl-oleoyl-glycerol (18:1/18:1)  [1]*"
+htgc_metabolites$Metabolite.Name[htgc_metabolites$Metabolite.Name == "3-(4-hydroxyphenyl) lactate (HPLA)"] <- "3-(4-hydroxyphenyl)lactate (HPLA)"
+# htgc_metabolites$Metabolite.Name[htgc_metabolites$Metabolite.Name == "lactoylvaline"] <- "valine"
+# htgc_metabolites$Metabolite.Name[htgc_metabolites$Metabolite.Name == "lactoylphenylalanine"] <- "phenylalanine"
+# htgc_metabolites$Metabolite.Name[htgc_metabolites$Metabolite.Name == "lactoylleucine"] <- "leucine"
+# htgc_metabolites$Metabolite.Name[htgc_metabolites$Metabolite.Name == "lactoylisoleucine"] <- "isoleucine"
+
+idx <- match(htgc_metabolites$Metabolite.Name, neo_data_metabolite$metabolites)
+htgc_metabolites$MA_code <- neo_data_metabolite$column[idx]
+
+writexl::write_xlsx(htgc_metabolites, path = here::here("output", "htgc_metabolites.xlsx"))
+
+# focus on the 118 metabolites and prevalent MASLD
+metabolites_col <- htgc_metabolites$MA_code[!is.na(htgc_metabolites$MA_code)]
+
+# Check missingness per metabolite column
+na_counts <- sapply(neo_data[metabolites_col], function(x) sum(is.na(x)))
+partial_missing <- names(na_counts[na_counts > 0 & na_counts < nrow(neo_data)])
+
+neo_data_filter <- neo_data %>%
+    dplyr::filter(if_any(all_of(metabolites_col), ~ !is.na(.)))
+
+metabolites_col[sapply(neo_data_filter[metabolites_col], function(x) sum(is.na(x))/nrow(neo_data_filter) * 100) > 30]
+# "MB_54953" "MB_1759"  "MB_55001" "MB_45968" "MB_52632" with missing more than 20% (of 599)
+# "MB_55001" "MB_52632" with missing more than 30% (of 599)
+
+metabolites_col_keep <- metabolites_col[!metabolites_col %in%  c("MB_55001", "MB_52632")]
+# metabolites_col_keep <- metabolites_col[!metabolites_col %in%  c("MB_54953", "MB_1759", "MB_55001", "MB_45968", "MB_52632")]
+
+# Scale metabolites (log then z-score)
+for (MB in metabolites_col_keep) {
+  neo_data_filter[[paste0(MB, "_scale")]] <- as.numeric(scale(log(neo_data_filter[[MB]])))
+}
+
+MBs_scaled <- paste0(metabolites_col_keep, "_scale")
+
+# Filter to MASLD cases and controls
+neo_data_masld <- neo_data_filter %>% 
+  dplyr::filter(MASLD %in% c(0, 1)) %>% 
+  dplyr::mutate(bmr_MJ = bmr * 0.004184)
+
+# Covariate sets 
+table(neo_data_masld$menopause2)
+neo_data_masld$menopause2 <- dplyr::case_when(
+  neo_data_masld$sexe == 1               ~ 0L,
+  !is.na(neo_data_masld$menopause2)      ~ as.integer(neo_data_masld$menopause2),
+  TRUE                            ~ NA_integer_
+)
+
+neo_data_masld$menopause2 <- dplyr::case_when(
+  neo_data_masld$menopause2 == 0 ~ "no", 
+  neo_data_masld$menopause2 == 1 ~ "postmenopausal",
+  neo_data_masld$menopause2 == 2 ~ "premenopausal",
+  neo_data_masld$menopause2 == 3 ~ "perimenopausal"
+) %>% factor(levels = c("no", "perimenopausal", "premenopausal", "postmenopausal"))
+
+table(neo_data_masld$menopause2)
+str(neo_data_masld$menopause2)
+
+# Summary table 1
+# dim(neo_data_masld)
+# str(neo_data_masld$smoking)
+
+neo_data_masld <- neo_data_masld %>% 
+  dplyr::mutate(
+    medA10gluclow = factor(case_when(
+      medA10gluclow %in% c(1, 2, 3) ~ "yes",
+      medA10gluclow == 0 ~ "no"
+    ), levels = c("no", "yes")),
+    medC10liplow = factor(case_when(
+      medC10liplow == 0 ~ "no",
+      medC10liplow == 1 ~ "yes"
+    ), levels = c("no", "yes")),
+    diab_prev = factor(case_when(
+      diab_prev == 0 ~ "no",
+      diab_prev == 1 ~ "yes"
+    ), levels = c("no", "yes")),
+    cvd = factor(case_when(
+      cvd == 0 ~ "no", 
+      cvd == 1 ~ "yes"
+    ), levels = c("no", "yes")),
+    sexe = factor(case_when(
+      sexe == 1 ~ "man",
+      sexe == 2 ~ "woman"
+    ), levels = c("man", "woman")),
+    smoking = factor(case_when(
+      smoking == 0 ~ "never",
+      smoking == 1 ~ "former",
+      smoking == 2 ~ "current"
+    ), levels = c("never", "former", "current"))
+  )
+
+# include overall group
+neo_data_masld %>%                          
+    tbl_summary(                          
+      include = c(sexe, leeftijd, TG_perc, bmim, ASAT1, ALAT1,
+                  leismeth, smoking, vetpercentage, medC10liplow, medA10gluclow, 
+                  diab_prev, cvd),            
+      by = MASLD, 
+      type = list(
+        c(medC10liplow, medA10gluclow, diab_prev, cvd, sexe, smoking) ~ "categorical"
+      ),
+      label = list(
+        sexe ~ "Sex", 
+        leeftijd ~ "Age",
+        TG_perc ~ "Triglycerides (%) in liver", 
+        bmim ~ "BMI",                                      
+        ASAT1 ~ "AST",                    
+        ALAT1 ~ "ALT",
+        leismeth ~ "Leisure activity",                    
+        smoking ~ "Smoking status",
+        vetpercentage ~ "Total fat percentage",            
+        medC10liplow ~ "Lipid-lowering medication",     
+        medA10gluclow ~ "Glucose-lowering medication",
+        diab_prev ~ "Diabetes",
+        cvd ~ "Cardiovascular disease"                     
+      ),                                      
+      missing_text = "Missing"                               
+    ) %>%                                                  
+    add_overall() %>% 
+  as_flex_table() %>% 
+  flextable::save_as_docx(path = here::here("table1.docx"))
+
+COVARIATES_BASE <- c("sexe", "leeftijd", "leismeth", "smoking",
+                     "vetpercentage", "medC10liplow", "diab_prev",
+                     "cvd", "bmr_MJ", "wdieet_x", "menopause2")
+
+COVARIATES_MET_MASLD <- c(COVARIATES_BASE, "dhdi")
+
+# Run metabolite -> MASLD logistic regressions
+Met_to_MASLD <- purrr::map_dfr(MBs_scaled, function(MB) {
+  fit_regression("MASLD", MB, COVARIATES_MET_MASLD, neo_data_masld,
+                 family = binomial(), exponentiate = TRUE)
+})
+
+# Add display labels
+Met_to_MASLD <- Met_to_MASLD %>% 
+  dplyr::mutate(
+    OR       = estimate,
+    # \u2013 is the unicode en-dash 
+    label    = sprintf("%.2f (%.2f\u2013%.2f)", estimate, ci_lower, ci_upper),
+    exposure = gsub("_scale", "", exposure)
+  )
+
+Met_to_MASLD$p_adj_fdr <- p.adjust(Met_to_MASLD$p_value, method = "BH")      # FDR
+Met_to_MASLD$p_adj_bonf <- p.adjust(Met_to_MASLD$p_value, method = "bonferroni") # Bonferroni
+
+Met_to_MASLD_2 <- htgc_metabolites %>% dplyr::select(MA_code, Metabolite.Name, `Estimate.(95%.CI)`) %>% 
+  right_join(Met_to_MASLD, by = c("MA_code" = "exposure")) %>% 
+  arrange(estimate) 
+
+# writexl::write_xlsx(Met_to_MASLD_2, path = here::here("Metabolites-to-Prevalent-MASLD.xlsx"))
+
+Met_to_MASLD_2_sig <- Met_to_MASLD_2 %>% dplyr::filter(p_adj_fdr < 0.05) # 104 with prevalent MASLD
+Met_to_MASLD_2_bonfsig <- Met_to_MASLD_2 %>% dplyr::filter(p_adj_bonf < 0.05) # 42 with prevalent MASLD
+
+# Met_to_MASLD %>% 
+#   dplyr::filter(p_adj_fdr < 0.05) %>% 
+#   pull(exposure) %>% length()
+# 
+# Met_to_MASLD_select <- Met_to_MASLD_2 %>%
+#   dplyr::filter(p_adj_bonf < 0.05)
+#   dplyr::mutate(exposure = gsub("_scale", "", exposure))
+
+# Display rounded results
+Met_to_MASLD_plot <- Met_to_MASLD_2 %>% 
+  dplyr::select(Metabolite.Name, beta, beta_ci_lower, beta_ci_upper, p_adj_fdr, p_adj_bonf) %>% 
+  dplyr::mutate(
+    fdr_size = case_when(p_adj_fdr >= 0.05 ~ FALSE,
+                         p_adj_fdr < 0.05 ~ TRUE),
+    fdr_color = case_when(
+      p_adj_fdr >= 0.05 ~ "NS",
+      p_adj_bonf < 0.05 & beta > 0 ~ "Bonf+",
+      p_adj_bonf < 0.05 & beta < 0 ~ "Bonf-",
+      p_adj_fdr < 0.05 & beta > 0 ~ "FDR+",
+      p_adj_fdr < 0.05 & beta < 0 ~ "FDR-"
+    ),
+    fdr_color = factor(fdr_color, levels = c("Bonf-", "FDR-", "NS", "FDR+", "Bonf+"))) %>% 
+  group_by(fdr_color) %>% 
+  mutate(rank = rank(p_adj_bonf),
+         fdr_label = case_when(
+           fdr_color %in% c("Bonf+") & rank <= 8 ~ Metabolite.Name,
+           fdr_color %in% c("Bonf-") & rank <= 8 ~ Metabolite.Name,
+           TRUE ~ NA_character_
+         )) %>% 
+  ungroup() %>% 
+  dplyr::select(-rank)
+
+writexl::write_xlsx(Met_to_MASLD_plot, here::here("output", "tables", "NEO_Metabolites_PreMASLD.xlsx"))
+
+table(Met_to_MASLD_plot$fdr_color)
+
+# Create volcano plot
+fig1 <- Met_to_MASLD_plot %>% 
+  ggplot(aes(
+    x = beta,
+    y = -log10(p_adj_bonf),
+    label = fdr_label
+  )) + 
+  geom_point(
+    aes(fill = fdr_color),
+    size = 3, pch = 21, 
+    color = "white"
+  ) +
+  labs(x = "log-OR", 
+       y = "-Log10 P-value-adj"
+       # title = "Prevalent MASLD associated metabolites"
+       ) +
+  scale_fill_manual(values = c(
+    "Bonf-" = "#0b5394", 
+    "FDR-" = "#6fa8dc",
+    "NS" = "grey",
+    "FDR+" = "#e6a0a0",
+    "Bonf+" = "#CC3311")) +
+  scale_x_continuous(limits = c(-1.1, 1.5)) +
+  scale_y_continuous(limits = c(0, 8)) +
+  ggrepel::geom_text_repel(
+    box.padding = 0.2,
+    size = 2.5, 
+    max.overlaps = 20,
+    segment.size = 0.3,
+    arrow = arrow(length = unit(0.01, "npc"), type = "closed"),
+    min.segment.length = 0, # always draw the segment
+    color = "black"
+  ) +
+  theme_bw() +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      size = 10,
+      colour = "black",
+      face = "bold"
+    ),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.title = element_text(size = 14, colour = "black", face = "bold"),
+    axis.title.x = element_text(
+      size = 10, color = "black", margin = margin(t = 5, r = 0, b = 0, l = 0)
+    ),
+    axis.title.y = element_text(
+      size = 10, color = "black", margin = margin(t = 0, r = 10, b = 0, l = 0)
+    ),
+    axis.text.x  = element_text(size = 10),                                                                                        
+    axis.text.y  = element_text(size = 10),       
+    legend.text = element_text(size = 10, colour = "black"),
+    legend.position = "bottom",
+    legend.box.margin = margin(t = -10, r = 0, b = 0, l = 0),
+    legend.title = element_blank()
+  ) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "red", linewidth = 0.5, alpha = 1) +
+  annotate("text", x = 1.3, y = -log10(0.05) + 0.2, label = "Bonf.adj.P = 0.05", size = 2.5, color = "tomato") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50", linewidth = 0.5, alpha = 1) +
+  # add annotations
+  annotate("segment", x = -0.5, xend = -0.8, y = 0, yend = 0, arrow = arrow(length = unit(0.15, "cm"), type = "closed"),
+           color = "grey30", linewidth = 0.4) +
+  annotate("text", x = -0.55, y = 0.3, label = "decreased odds of prevalent MASLD", size = 2.5, color = "grey30") +
+  # add another
+  annotate("segment", x = 0.5, xend = 0.8, y = 0, yend = 0, arrow = arrow(length = unit(0.15, "cm"), type = "closed"),
+           color = "grey30", linewidth = 0.4) +
+  annotate("text", x = 0.55, y = 0.3, label = "increased odds of prevalent MASLD", size = 2.5, color = "grey30")
+
+fig1
+
+```
+
+## Compare the metabolite names
+
+```{r}
+data_neo_merged_keep <- openxlsx::read.xlsx(xlsxFile = "../output/reports/data_neo_merged_keep.xlsx")
+
+Met_to_MASLD_plot$Metabolite_Name <- Met_to_MASLD_plot$Metabolite.Name %>%
+  gsub(" \\*", "", .) %>%
+  gsub("\\[[0-9]\\]", "", .) %>%
+  gsub("\\*", "", .) %>%
+  gsub("X - ", "X-", .) %>%
+  trimws()
+
+# Met_to_MASLD_plot_sig <- Met_to_MASLD_plot %>% dplyr::filter(p_adj_fdr < 0.05)
+Met_to_MASLD_2$Metabolite_Name <- Met_to_MASLD_2$Metabolite.Name %>%
+  gsub(" \\*", "", .) %>%
+  gsub("\\[[0-9]\\]", "", .) %>%
+  gsub("\\*", "", .) %>%
+  gsub("X - ", "X-", .) %>%
+  trimws()
+
+Met_to_MASLD_plot_sig <- Met_to_MASLD_2 %>% dplyr::filter(p_adj_bonf < 0.05)
+
+Metabolites_saved = Met_to_MASLD_plot_sig$Metabolite_Name[Met_to_MASLD_plot_sig$Metabolite_Name %in% data_neo_merged_keep$Metabolite_Name]
+Met_to_MASLD_plot_sig$Metabolite_Name[!Met_to_MASLD_plot_sig$Metabolite_Name %in% data_neo_merged_keep$Metabolite_Name]
+
+saveRDS(Metabolites_saved, "Metabolites_saved.rds")
+```
+
+## Scatter plot for associations
+
+```{r}
+htgc_metabolites <- htgc_metabolites %>% 
+  dplyr::mutate(
+    BETA = as.numeric(str_extract(`Estimate.(95%.CI)`, "^[\\d.\\-]+")),
+    Low_Beta = as.numeric(str_extract(`Estimate.(95%.CI)`, "(?<=\\()\\s*[\\d.\\-]+")),
+    UPPER_Beta = as.numeric(str_extract(`Estimate.(95%.CI)`, "[\\d.\\-]+(?=\\s*\\))"))
+  )
+
+Met_to_MASLD_plot_sig <- Met_to_MASLD_plot_sig %>% 
+  left_join(htgc_metabolites %>% 
+              dplyr::select(Metabolite.Name, BETA, Low_Beta, UPPER_Beta),
+            by = c("Metabolite.Name"))
+```
+
+## plot
+
+```{r}
+# plot the scatter plot
+make_scatter_ci <- function(data, x_col, y_col, x_lab, y_lab,
+                            x_low, x_high, y_low, y_high) {
+  data <- data %>% 
+    dplyr::mutate(direction = case_when(
+      sign(.data[[x_col]]) == sign(.data[[y_col]]) ~ "Concordant",
+      TRUE ~ "Disconcordant"
+    ))
+  
+  dir_color <- c(
+    "Concordant" = "#0072B2",
+    "Disconcordant" = "#D55E00"
+  )
+  
+  ggplot(data, aes(x = .data[[x_col]], 
+                   y = .data[[y_col]])) +
+    geom_vline(xintercept = 0, linetype = "dashed", alpha = 0.5) +
+    geom_hline(yintercept = 0, linetype = "dashed", alpha = 0.5) +
+    # geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "grey50", alpha = 0.5) + 
+    # CI for x and y_col
+    geom_errorbar(data = data,
+                  aes(ymin = .data[[y_low]], ymax = .data[[y_high]], color = direction),
+                  width = 0, alpha = 0.6) +
+    geom_errorbarh(data = data,
+                   aes(xmin = .data[[x_low]], xmax = .data[[x_high]], color = direction),
+                   height = 0, alpha = 0.6) +
+    geom_point(data = data,
+               aes(color = direction), size = 2.5, alpha = 0.9) +
+    ggrepel::geom_text_repel(
+      data = data %>% 
+        dplyr::filter(direction == "Concordant") %>% 
+        dplyr::mutate(concordant_dir = ifelse(.data[[x_col]] > 0, "positive", "negative")) %>% 
+        dplyr::group_by(concordant_dir) %>% 
+        dplyr::slice_max((abs(.data[[x_col]]) + abs(.data[[y_col]]))/2, n = 5) %>% 
+        dplyr::ungroup(),
+      aes(label = Metabolite_Name), size = 2.5, max.overlaps = 20,
+      segment.size = 0.3,
+      arrow = arrow(length = unit(0.01, "npc"), type = "closed"),
+      min.segment.length = 0 # always draw the segment
+    ) +
+   scale_color_manual(values = dir_color, 
+                      name = "Effect direction") +
+    labs(x = x_lab, y = y_lab) +
+    theme_bw() +
+    theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      size = 10,
+      colour = "black"
+    ),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.title = element_text(size = 12, colour = "black", face = "bold"),
+    axis.title.x = element_text(
+      size = 10, color = "black", margin = margin(t = 5, r = 0, b = 0, l = 0), face = "bold"
+    ),
+    axis.title.y = element_text(
+      size = 10, color = "black", margin = margin(t = 0, r = 10, b = 0, l = 0), face = "bold"
+    ),
+    axis.text.x  = element_text(size = 10),                                                                               
+    axis.text.y  = element_text(size = 10),       
+    legend.text = element_text(size = 10, colour = "black"),
+    legend.position = "bottom",
+    legend.box.margin = margin(t = -10, r = 0, b = 0, l = 0)
+  )
+}
+
+scatter_plot <- make_scatter_ci(Met_to_MASLD_plot_sig, "BETA", "beta", 
+                "Association with HTGC (β with 95%CI)", 
+                "Association with MASLD (log-OR with 95%CI)",
+               x_low = "Low_Beta", x_high = "UPPER_Beta",  
+               y_low = "beta_ci_lower", y_high = "beta_ci_upper")  
+
+fig_combined <- (fig1 + scatter_plot) +
+  plot_layout(ncol = 2) +
+  plot_annotation(tag_levels = "A") &
+  theme(plot.tag = element_text(face = "bold"),
+        # legend.position = "bottom",
+        # legend.box.margin = margin(t = -20, r = 0, b = 0, l = 0)
+        )
+fig_combined
+
+ggsave(here::here("output", "figures", "Figure2_v2.jpeg"), fig_combined, width = 12, height = 5, units = "in", dpi = 300)
+ggsave(here::here("output", "figures", "Figure2_v2.pdf"), fig_combined,
+       # cairo_pdf support better
+       width = 12, height = 5, units = "in", device = cairo_pdf)
+```
+

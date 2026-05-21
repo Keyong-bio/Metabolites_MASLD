@@ -24,6 +24,17 @@ compute_mr_power_binary <- function(N, K, R2xz, OR, alpha = 0.05){
   1 - pchisq(threschi, 1, NCP)
 }
 
+# find the OR at which power equals a target (default 0.8) via root-finding
+find_or_at_power <- function(N, K, R2xz, target_power = 0.8, alpha = 0.05,
+                             or_range = c(1.001, 5)) {
+  f <- function(or) compute_mr_power_binary(N, K, R2xz, or, alpha) - target_power
+  # check whether power at the upper bound is still below the target
+  if (f(or_range[2]) < 0) return(NA_real_)
+  # check whether power at the lower bound already exceeds the target
+  if (f(or_range[1]) > 0) return(or_range[1])
+  uniroot(f, interval = or_range, tol = 1e-6)$root
+}
+
 # compute R-squared for each metabolite-outcome pair
 compute_r2 <- function(harmonized_list) {
   bind_rows(lapply(harmonized_list, function(outcome_list) {
@@ -33,7 +44,7 @@ compute_r2 <- function(harmonized_list) {
         dplyr::mutate(R2 = 2 * eaf.exposure * (1 - eaf.exposure) * beta.exposure^2) %>%
         dplyr::summarise(metabolite = exposure[1],
                          outcome = outcome[1],
-                         n_snp = n(),
+                         n_snp = dplyr::n(),
                          full_r2 = sum(R2))
     }))
   }))
@@ -118,6 +129,7 @@ outcome_map <- c(
 
 # EPIC power analysis
 r2_EPIC <- compute_r2(df$harmonized_EPIC)
+
 r2_EPIC$metabolite <-  dplyr::case_match(
   r2_EPIC$metabolite,
   "M52682" ~ "1-(1-enyl-palmitoyl)-2-linoleoyl-gpc (p-16:0/18:2)", 
@@ -132,6 +144,16 @@ results_EPI <- run_power_grid(
   outcome_info = outcome_info,
   outcome_map = outcome_map
 )
+
+# find the OR at power = 0.8 for each metabolite-outcome pair
+or80_EPIC <- results_EPI %>%
+  dplyr::distinct(dataset, Exposure, N, K, R2) %>%
+  dplyr::rowwise() %>%
+  dplyr::mutate(OR_at_80 = find_or_at_power(N, K, R2)) %>%
+  dplyr::ungroup()
+
+knitr::kable(or80_EPIC, digits = 3,
+             caption = "OR needed for 80% power (EPIC/INTERVAL)")
 
 p_power1 <- plot_power_curves(results_EPI, "EPIC-Norfolk & INTERVAL Metabolite across five MASLD GWAS")
 
@@ -154,8 +176,20 @@ results_CLSA <- run_power_grid(
   outcome_map = outcome_map
 )
 
+# find the OR at power = 0.8 for each metabolite-outcome pair
+or80_CLSA <- results_CLSA %>%
+  dplyr::distinct(dataset, Exposure, N, K, R2) %>%
+  dplyr::rowwise() %>%
+  dplyr::mutate(OR_at_80 = find_or_at_power(N, K, R2)) %>%
+  dplyr::ungroup()
+
+knitr::kable(or80_CLSA, digits = 3,
+             caption = "OR needed for 80% power (CLSA)")
+
 p_power2 <- plot_power_curves(results_CLSA, "CLSA Metabolite across five MASLD GWAS")
 print(p_power2)
+
+
 ```
 
 # 4. Combine the plots
@@ -167,6 +201,17 @@ figure <- ggpubr::ggarrange(p_power1, p_power2,
 # save figure to pdf version
 ggsave(filename = here::here("output", "figures", "Combined_power.pdf"), plot = figure, width = 8, height = 8, units = "in",
        dpi = 300)
+
+# combine the OR at 80% power
+or_80_combined <- dplyr::bind_rows(
+  or80_EPIC %>% dplyr::mutate(exposure_source = "EPIC & INTERVAL") %>% relocate(exposure_source),
+  or80_CLSA %>% dplyr::mutate(exposure_source = "CLSA") %>% relocate(exposure_source)
+) %>% 
+  relocate(Exposure, .after = exposure_source)
+
+write.xlsx(or_80_combined, file = here("output", "tables", "or_80_combined.xlsx"))
+
+print(or_80_combined)
 
 ```
 
